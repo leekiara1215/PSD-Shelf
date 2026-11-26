@@ -6,7 +6,10 @@ import json
 import mimetypes
 import os
 import queue
+import re
 import secrets
+import sqlite3
+import stat
 import signal
 import shutil
 import subprocess
@@ -14,13 +17,15 @@ import sys
 import tempfile
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from contextlib import nullcontext
 
+from .cache import CacheStore, decode_document, encode_document
 from .format import FormatError, parse_document
 from .render import make_tile, peak_rss
 
@@ -38,6 +43,10 @@ class Entry:
     phase: str = "ready"
     cache_root: Path = None
     result: dict = None
+
+    @property
+    def spool_bytes(self):
+        return self.doc.row_bytes * self.doc.height * self.doc.preview_channels
 
     @property
     def spool(self):
@@ -84,96 +93,253 @@ class Entry:
 class Catalog:
     folder: str = ""
     entries: dict = field(default_factory=dict)
-    cache_root: Path = None
     scan_seconds: float = 0
+    restored: bool = False
+    changes: dict = field(default_factory=dict)
+
+
+def source_revision(source, info):
+    stat_key = f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+    return hashlib.blake2b(os.fsencode(source) + b"\0" + stat_key.encode(), digest_size=16).hexdigest()
 
 
 class Shelf:
     def __init__(self, cache_dir, cache_gib):
-        self.cache_dir = cache_dir
+        self.store = CacheStore(cache_dir)
+        self.wheel_zoom = self.store.setting("wheel_zoom") == "on"
         self.max_disk = int(cache_gib * 1024 ** 3)
         self.catalog = Catalog()
         self.lock = threading.Lock()
         self.scan_lock = threading.Lock()
+        self.job_lock = threading.Lock()
+        self.scan_job = None
+        self.scan_thread = None
+        self.closing = threading.Event()
         self.tasks = queue.Queue()
         self.worker = None
+        self.worker_entry = None
+        self.wanted = frozenset()
         self.cache = OrderedDict()
         self.cache_bytes = 0
+        self.in_use = Counter()
         self.tile_slots = threading.BoundedSemaphore(2)
         self.thread = threading.Thread(target=self.run_queue, daemon=True)
         self.thread.start()
 
-    def select(self, folder):
+    def entry_from_record(self, source, name, record):
+        revision, payload, error = record
+        entry = Entry(revision, name, decode_document(source, payload), error, cache_root=self.store.composites)
+        doc = entry.doc
+        if not doc:
+            entry.phase = "error"
+        elif doc.problem:
+            entry.phase, entry.error = "unavailable", doc.problem
+        elif doc.compression in (2, 3):
+            if entry.spool_bytes > self.max_disk:
+                entry.phase = "limited"
+                entry.error = "合成图超过磁盘预览配额"
+            else:
+                entry.phase = "waiting"
+                try:
+                    if entry.spool.stat().st_size == entry.spool_bytes:
+                        entry.phase = "ready"
+                except OSError:
+                    pass
+        return entry
+
+    def restore(self):
+        folder = self.store.setting("folder")
+        if not folder:
+            return
+        entries = {}
+        for name, record in self.store.records(folder).items():
+            entry = self.entry_from_record(Path(folder) / name, name, record)
+            entries[entry.identifier] = entry
+        with self.lock:
+            self.catalog = Catalog(folder, entries, restored=True)
+
+    def start_scan(self, folder):
+        with self.job_lock:
+            if self.closing.is_set():
+                raise FormatError("预览服务正在关闭")
+            if self.scan_job and self.scan_job["phase"] not in ("done", "error"):
+                raise FormatError("已有文件夹正在索引")
+            key = secrets.token_hex(12)
+            self.scan_job = {"id": key, "phase": "discovering", "total": 0, "done": 0}
+            self.scan_thread = threading.Thread(target=self.run_scan, args=(key, folder), daemon=True)
+            self.scan_thread.start()
+            return self.scan_job.copy()
+
+    def scan_progress(self, key):
+        with self.job_lock:
+            if self.scan_job and self.scan_job["id"] == key:
+                return self.scan_job.copy()
+        return None
+
+    def run_scan(self, key, folder):
+        def report(phase, total=None, done=None, message=None):
+            with self.job_lock:
+                if self.scan_job["id"] != key:
+                    return
+                self.scan_job["phase"] = phase
+                if total is not None:
+                    self.scan_job["total"] = total
+                if done is not None:
+                    self.scan_job["done"] = done
+                if message is not None:
+                    self.scan_job["message"] = message
+
+        try:
+            self.select(folder, report=report)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            report("error", message=str(exc))
+        except Exception as exc:
+            print(f"Folder indexing failed: {exc}", file=sys.stderr)
+            report("error", message="无法完成画板索引")
+        else:
+            report("done")
+
+    def find_sources(self, folder, scan_errors, report):
+        sources = []
+        for current, dirs, files in os.walk(folder, onerror=scan_errors.append):
+            if self.closing.is_set():
+                raise OSError("索引已停止")
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for name in sorted(files, key=str.casefold):
+                source = Path(current) / name
+                if source.suffix.lower() not in (".psd", ".psb"):
+                    continue
+                try:
+                    info = source.lstat()
+                except OSError as exc:
+                    scan_errors.append(exc)
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    sources.append((source, info))
+                    if report and len(sources) % 32 == 0:
+                        report("discovering", len(sources), 0)
+        return sources
+
+    def select(self, folder, report=None):
         path = Path(folder).expanduser().resolve(strict=True)
         if not path.is_dir():
             raise FormatError("请选择文件夹")
+        folder = str(path)
         started = time.monotonic()
         with self.scan_lock:
-            root = Path(tempfile.mkdtemp(dir=self.cache_dir))
-            catalog = Catalog(str(path), cache_root=root)
-            scan_errors = []
-
-            def on_error(error):
-                scan_errors.append(str(error))
-
-            try:
-                for current, dirs, files in os.walk(path, onerror=on_error):
-                    dirs[:] = sorted(d for d in dirs if not d.startswith("."))
-                    for name in sorted(files, key=str.casefold):
-                        source = Path(current) / name
-                        if source.suffix.lower() not in (".psd", ".psb") or source.is_symlink():
-                            continue
-                        relative = source.relative_to(path).as_posix()
-                        digest = hashlib.blake2b(os.fsencode(relative), digest_size=12).hexdigest()
-                        entry = Entry(root.name + "-" + digest, relative, cache_root=root)
-                        try:
-                            entry.doc = parse_document(source)
-                            if entry.doc.problem:
-                                entry.phase = "unavailable"
-                                entry.error = entry.doc.problem
-                            elif entry.doc.compression in (2, 3):
-                                entry.phase = "waiting"
-                        except (OSError, FormatError) as exc:
-                            entry.error = str(exc)
-                            entry.phase = "error"
-                        catalog.entries[entry.identifier] = entry
-                if not catalog.entries and scan_errors:
-                    raise OSError(scan_errors[0])
-            except BaseException:
-                shutil.rmtree(root, ignore_errors=True)
-                raise
-            catalog.scan_seconds = time.monotonic() - started
+            previous = self.store.records(folder)
             with self.lock:
-                previous = self.catalog.cache_root
-                self.catalog = catalog
-                self.cache.clear()
-                self.cache_bytes = 0
-                if self.worker:
+                active = self.catalog.entries if self.catalog.folder == folder else {}
+            entries, changed, seen, scan_errors = {}, {}, set(), []
+            added = modified = 0
+            sources = self.find_sources(path, scan_errors, report)
+            total = len(sources)
+            if report:
+                report("indexing", total, 0)
+            next_report = started
+            for done, (source, info) in enumerate(sources, 1):
+                if self.closing.is_set():
+                    raise OSError("索引已停止")
+                name = source.relative_to(path).as_posix()
+                seen.add(name)
+                revision = source_revision(source, info)
+                saved = previous.get(name)
+                if saved and saved[0] == revision:
+                    entry = active.get(revision) or self.entry_from_record(source, name, saved)
+                else:
+                    try:
+                        doc = parse_document(source)
+                        if revision != source_revision(source, source.lstat()):
+                            raise FormatError("源文件正在写入，请稍后刷新")
+                        record = (revision, encode_document(doc), "")
+                        changed[name] = record
+                    except (OSError, FormatError) as exc:
+                        # An incomplete save should be retried on the next refresh.
+                        record = (revision, None, str(exc))
+                    entry = self.entry_from_record(source, name, record)
+                    if saved:
+                        modified += 1
+                    else:
+                        added += 1
+                entries[entry.identifier] = entry
+                now = time.monotonic()
+                if report and now >= next_report:
+                    report("indexing", total, done)
+                    next_report = now + 0.15
+            if not entries and scan_errors:
+                raise OSError(str(scan_errors[0]))
+            if self.closing.is_set():
+                raise OSError("索引已停止")
+            if report:
+                report("saving", total, total)
+            removed = previous.keys() - seen if not scan_errors else set()
+            self.store.save_scan(folder, changed, removed)
+            with self.lock:
+                for entry in entries.values():
+                    if (entry.phase == "limited" and entry.doc and entry.doc.compression in (2, 3)
+                            and entry.spool_bytes <= self.max_disk):
+                        entry.phase, entry.error = "waiting", ""
+                self.catalog = Catalog(folder, entries, time.monotonic() - started, changes={
+                    "added": added, "modified": modified, "removed": len(removed),
+                    "warnings": len(scan_errors),
+                })
+                if self.worker_entry and entries.get(self.worker_entry.identifier) is not self.worker_entry:
                     self.worker.terminate()
-                    self.worker.wait()
-            if previous:
-                shutil.rmtree(previous, ignore_errors=True)
-        return self.snapshot()
+                self.wanted &= entries.keys()
+        if report is None:
+            return self.snapshot()
+        return None
 
     def snapshot(self):
         with self.lock:
             catalog = self.catalog
             return {
                 "folder": catalog.folder, "scanSeconds": catalog.scan_seconds,
+                "restored": catalog.restored, "changes": catalog.changes, "wheelZoom": self.wheel_zoom,
                 "documents": [entry.public() for entry in catalog.entries.values()],
             }
 
-    def statuses(self):
+    def save_wheel_zoom(self, enabled):
+        self.store.save_setting("wheel_zoom", "on" if enabled else "off")
+        self.wheel_zoom = enabled
+
+    def statuses(self, wanted=None):
         with self.lock:
-            return {key: entry.status() for key, entry in self.catalog.entries.items()}
+            entries = self.catalog.entries
+            keys = entries if wanted is None else (key for key in wanted if key in entries)
+            return {key: entries[key].status() for key in keys}
+
+    def enqueue(self, entry):
+        if entry.phase == "waiting":
+            entry.phase = "queued"
+            self.tasks.put(entry)
 
     def prepare(self, identifier):
         with self.lock:
             entry = self.catalog.entries.get(identifier)
-            if entry and entry.phase == "waiting":
-                entry.phase = "queued"
-                self.tasks.put(entry)
-            return entry.status() if entry else None
+            if entry:
+                self.enqueue(entry)
+                return entry.status()
+        return None
+
+    def interest(self, identifiers, target):
+        with self.lock:
+            previous = self.wanted
+            self.wanted = frozenset([target]) if target else frozenset()
+            for key in previous - self.wanted:
+                entry = self.catalog.entries.get(key)
+                if entry and entry.phase == "queued":
+                    entry.phase = "waiting"
+            statuses = {}
+            for key in identifiers:
+                entry = self.catalog.entries.get(key)
+                if entry:
+                    if key == target:
+                        if key not in previous and entry.phase == "limited" and entry.spool_bytes <= self.max_disk:
+                            entry.phase, entry.error = "waiting", ""
+                        self.enqueue(entry)
+                    statuses[key] = entry.status()
+            return statuses
 
     def run_queue(self):
         while True:
@@ -182,47 +348,85 @@ class Shelf:
                 return
             self.run_preparation(entry)
 
+    def reserve_composite(self, entry):
+        files = []
+        used = 0
+        for path in self.store.composites.glob("*.bin"):
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                continue
+            files.append((info.st_mtime, path, info.st_size))
+            used += info.st_size
+        wanted = entry.spool_bytes
+        free = shutil.disk_usage(self.store.composites).free
+        for _, path, size in sorted(files):
+            if used + wanted <= self.max_disk and wanted + 256 * MIB <= free:
+                break
+            key = path.stem
+            if self.in_use[key] or key in self.wanted:
+                continue
+            path.unlink(missing_ok=True)
+            used -= size
+            free += size
+            cached = self.catalog.entries.get(key)
+            self.store.composites.joinpath(key + ".json").unlink(missing_ok=True)
+            if cached and cached.phase == "ready":
+                cached.phase, cached.result = "waiting", None
+        return used + wanted <= self.max_disk and wanted + 256 * MIB <= free
+
     def run_preparation(self, entry):
         with self.lock:
-            if entry.identifier not in self.catalog.entries:
+            if self.catalog.entries.get(entry.identifier) is not entry or entry.phase != "queued":
                 return
             doc = entry.doc
-            wanted = doc.row_bytes * doc.height * doc.preview_channels
-            used = sum(file.stat().st_size for file in entry.cache_root.glob("*.bin"))
-            free = shutil.disk_usage(entry.cache_root).free
-            if used + wanted > self.max_disk or wanted + 256 * MIB > free:
-                entry.error = f"磁盘缓存空间不足 · 该文件需要 {wanted / 1024**3:.2f} GiB"
-                entry.phase = "error"
-                return
             try:
+                try:
+                    existing_size = entry.spool.stat().st_size
+                except FileNotFoundError:
+                    existing_size = -1
+                if existing_size == entry.spool_bytes:
+                    entry.phase = "ready"
+                    return
+                if not self.reserve_composite(entry):
+                    entry.error = f"磁盘缓存空间不足 · 该文件需要 {entry.spool_bytes / 1024**3:.2f} GiB"
+                    entry.phase = "limited"
+                    return
+                entry.status_path.unlink(missing_ok=True)
                 command = [sys.executable]
                 command += ["--prepare-zip"] if getattr(sys, "frozen", False) else ["-m", "psd_shelf.render"]
                 worker = subprocess.Popen(command + [
                     str(doc.path), str(entry.spool), str(entry.status_path), str(doc.size), str(doc.mtime_ns),
                 ])
             except OSError as exc:
-                entry.phase = "error"
-                entry.error = str(exc)
+                entry.phase, entry.error = "error", str(exc)
                 return
             entry.phase = "preparing"
-            self.worker = worker
+            self.worker, self.worker_entry = worker, entry
         code = worker.wait()
         with self.lock:
-            self.worker = None
-            if entry.identifier not in self.catalog.entries:
+            self.worker, self.worker_entry = None, None
+            for path in (entry.spool, entry.status_path):
+                path.with_name(path.name + ".writing").unlink(missing_ok=True)
+            if self.catalog.entries.get(entry.identifier) is not entry:
                 return
             status = entry.status()
             if code or status["phase"] not in ("ready", "error"):
                 status = {"phase": "error", "message": "后台解码进程提前结束"}
-            entry.result = status
-            entry.phase = status["phase"]
+            entry.result, entry.phase = status, status["phase"]
 
     def entry(self, identifier):
         with self.lock:
             return self.catalog.entries.get(identifier)
 
-    def tile(self, entry, board, level, x, y):
+    def preview(self, entry, board):
+        item = entry.doc.artboards[board]
+        level = min(8, (max(item.width, item.height) - 1).bit_length())
+        return self.tile(entry, board, level, 0, 0, cached_only=entry.phase != "ready")
+
+    def tile(self, entry, board, level, x, y, cached_only=False):
         key = (entry.identifier, board, level, x, y)
+        encoded_key = "/".join(map(str, key))
         with self.lock:
             cached = self.cache.get(key)
             if cached is not None:
@@ -231,8 +435,36 @@ class Shelf:
         with self.tile_slots:
             if not self.entry(entry.identifier):
                 raise FormatError("文件夹已切换")
-            spool = entry.spool if entry.doc.compression in (2, 3) else None
-            result = make_tile(entry.doc, entry.doc.artboards[board], level, x, y, spool)
+            try:
+                result = self.store.tile(encoded_key)
+            except sqlite3.Error:
+                result = None
+            if result is None and cached_only:
+                return None
+            if result is None:
+                spool = entry.spool if entry.doc.compression in (2, 3) else None
+                if spool:
+                    with self.lock:
+                        if entry.phase != "ready":
+                            return None
+                        self.in_use[entry.identifier] += 1
+                        try:
+                            if time.time() - spool.stat().st_mtime > 60:
+                                spool.touch(exist_ok=True)
+                        except OSError:
+                            self.in_use[entry.identifier] -= 1
+                            raise
+                    try:
+                        result = make_tile(entry.doc, entry.doc.artboards[board], level, x, y, spool)
+                    finally:
+                        with self.lock:
+                            self.in_use[entry.identifier] -= 1
+                else:
+                    result = make_tile(entry.doc, entry.doc.artboards[board], level, x, y)
+                try:
+                    self.store.save_tile(encoded_key, result)
+                except sqlite3.Error:
+                    pass
         with self.lock:
             if entry.identifier in self.catalog.entries and key not in self.cache:
                 self.cache[key] = result
@@ -243,12 +475,27 @@ class Shelf:
         return result
 
     def close(self):
+        self.closing.set()
         with self.lock:
             self.catalog = Catalog()
             if self.worker:
                 self.worker.terminate()
         self.tasks.put(None)
         self.thread.join(timeout=3)
+        with self.job_lock:
+            scan_thread = self.scan_thread
+        if scan_thread:
+            scan_thread.join()
+
+
+class ShelfHTTPServer(ThreadingHTTPServer):
+    # Drain in-flight cache requests before the temporary directory is removed.
+    daemon_threads = False
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(8)
+        return connection, address
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -256,14 +503,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.verbose:
             super().log_message(fmt, *args)
 
-    def send_bytes(self, data, mime, status=200, cache="no-store"):
+    def send_bytes(self, data, mime, status=200, cache="no-store", headers=None):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
+        if self.command == "HEAD":
+            return
         try:
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
@@ -317,22 +568,65 @@ class Handler(BaseHTTPRequestHandler):
         path = target.path
         if path == "/api/catalog":
             self.json(self.server.shelf.snapshot())
+        elif path == "/api/scan":
+            key = parse_qs(target.query).get("id", [""])[0]
+            job = self.server.shelf.scan_progress(key)
+            self.json(job if job else {"error": "索引任务已结束"}, 200 if job else 404)
         elif path == "/api/status":
-            self.json(self.server.shelf.statuses())
+            ids = parse_qs(target.query).get("id")
+            self.json(self.server.shelf.statuses(ids))
         elif path == "/api/metrics":
             self.json({"serverPeakRss": peak_rss(), "pid": os.getpid()})
-        elif path.startswith("/tile/") or path.startswith("/thumbnail/"):
+        elif path == "/assets/maomao-wait.mp4":
+            self.send_scan_video()
+        elif path.startswith(("/tile/", "/thumbnail/", "/preview/")):
             self.media(path.split("/")[1:])
         else:
             assets = {
                 "/": "index.html", "/app.js": "app.js", "/style.css": "style.css",
                 "/vendor/openseadragon.min.js": "vendor/openseadragon.min.js",
+                "/assets/maomao-wait.png": "assets/maomao-wait.png",
             }
             static = STATIC / assets[path] if path in assets else None
             if static and static.is_file():
                 self.send_bytes(static.read_bytes(), mimetypes.guess_type(static)[0] or "application/octet-stream")
             else:
                 self.json({"error": "找不到资源"}, 404)
+
+    def do_HEAD(self):
+        if urlsplit(self.path).path != "/assets/maomao-wait.mp4":
+            self.json({"error": "找不到资源"}, 404)
+        elif not self.allowed_host() or not self.desktop_session_allowed():
+            self.json({"error": "预览会话无效"}, 403)
+        else:
+            self.send_scan_video()
+
+    def send_scan_video(self):
+        path = STATIC / "assets" / "maomao-wait.mp4"
+        if not path.is_file():
+            self.json({"error": "找不到动画素材"}, 404)
+            return
+        headers = {"Accept-Ranges": "bytes"}
+        cache = "private, max-age=86400"
+        requested = self.headers.get("Range")
+        data = path.read_bytes()
+        if not requested:
+            self.send_bytes(data, "video/mp4", cache=cache, headers=headers)
+            return
+        size = len(data)
+        span = re.fullmatch(r"bytes=([0-9]{0,16})-([0-9]{0,16})", requested)
+        if span and any(span.groups()):
+            first, last = span.groups()
+            if first:
+                start, end = int(first), min(int(last), size - 1) if last else size - 1
+            else:
+                start, end = max(0, size - int(last)), size - 1
+            if start <= end:
+                headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+                self.send_bytes(data[start:end + 1], "video/mp4", 206, cache, headers)
+                return
+        headers["Content-Range"] = f"bytes */{size}"
+        self.send_bytes(b"", "video/mp4", 416, headers=headers)
 
     def media(self, parts):
         shelf = self.server.shelf
@@ -350,6 +644,15 @@ class Handler(BaseHTTPRequestHandler):
                     source.seek(start)
                     data = source.read(size)
                 self.send_bytes(data, "image/jpeg", cache="private, max-age=86400")
+            elif kind == "preview" and len(coordinates) == 1:
+                board = int(coordinates[0])
+                if not 0 <= board < len(doc.artboards):
+                    raise FormatError("画板不存在")
+                data = shelf.preview(entry, board)
+                if data:
+                    self.send_bytes(data, "image/png", cache="private, max-age=86400")
+                else:
+                    self.json({"error": "暂无缓存预览"}, 404)
             elif kind == "tile" and len(coordinates) == 4:
                 if entry.status()["phase"] != "ready":
                     self.json({"error": "预览尚未准备好"}, 409)
@@ -358,7 +661,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0 <= board < len(doc.artboards):
                     raise FormatError("画板不存在")
                 data = shelf.tile(entry, board, level, x, y)
-                self.send_bytes(data, "image/png", cache="private, max-age=86400")
+                if data:
+                    self.send_bytes(data, "image/png", cache="private, max-age=86400")
+                else:
+                    self.json({"error": "预览缓存已淘汰"}, 409)
             else:
                 self.json({"error": "找不到预览"}, 404)
         except (OSError, ValueError) as exc:
@@ -383,10 +689,13 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise FormatError("请求格式无效")
-            if self.path == "/api/folder":
+            if self.path in ("/api/folder", "/api/scan"):
                 if not isinstance(data.get("folder"), str) or not data["folder"].strip():
                     raise FormatError("请输入文件夹路径")
-                self.json(shelf.select(data["folder"]))
+                if self.path == "/api/scan":
+                    self.json(shelf.start_scan(data["folder"]), 202)
+                else:
+                    self.json(shelf.select(data["folder"]))
             elif self.path == "/api/folders":
                 folder = data.get("folder")
                 if folder is not None and not isinstance(folder, str):
@@ -404,6 +713,27 @@ class Handler(BaseHTTPRequestHandler):
                     "parent": str(directory.parent) if directory != directory.parent else None,
                     "children": children,
                 })
+            elif self.path == "/api/interest":
+                ids = data.get("ids")
+                if not isinstance(ids, list) or len(ids) > 8 or any(not isinstance(key, str) for key in ids):
+                    raise FormatError("预览范围无效")
+                target = data.get("target")
+                if target is not None and (not isinstance(target, str) or target not in ids):
+                    raise FormatError("预览目标无效")
+                self.json(shelf.interest(ids, target))
+            elif self.path == "/api/preferences":
+                wheel_zoom = data.get("wheelZoom")
+                if not isinstance(wheel_zoom, bool):
+                    raise FormatError("滚轮偏好无效")
+                shelf.save_wheel_zoom(wheel_zoom)
+                self.json({"wheelZoom": wheel_zoom})
+            elif self.path == "/api/source":
+                key = data.get("id")
+                entry = shelf.entry(key) if isinstance(key, str) else None
+                if not entry or not entry.doc:
+                    self.json({"error": "找不到源文件"}, 404)
+                else:
+                    self.json({"path": str(entry.doc.path)})
             elif self.path == "/api/prepare":
                 identifier = data.get("id")
                 if not isinstance(identifier, str):
@@ -412,7 +742,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(status if status else {"error": "文件不存在"}, 200 if status else 404)
             else:
                 self.json({"error": "找不到接口"}, 404)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             self.json({"error": str(exc)}, 422)
 
 
@@ -422,6 +752,7 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--cache-gib", type=float, default=16)
     parser.add_argument("--cache-dir", type=Path)
+    parser.add_argument("--persistent-cache", type=Path)
     parser.add_argument("--open", action="store_true", help="open in the default browser")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--desktop", action="store_true", help=argparse.SUPPRESS)
@@ -432,15 +763,20 @@ def main():
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, terminate)
-    with tempfile.TemporaryDirectory(prefix="psd-shelf-", dir=args.cache_dir) as temporary:
+    cache = nullcontext(args.persistent_cache) if args.persistent_cache else tempfile.TemporaryDirectory(
+        prefix="psd-shelf-", dir=args.cache_dir
+    )
+    with cache as temporary:
         shelf = Shelf(temporary, args.cache_gib)
-        try:
-            with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        with ShelfHTTPServer(("127.0.0.1", args.port), Handler) as server:
+            try:
                 server.shelf = shelf
                 server.verbose = args.verbose
                 server.desktop_token = secrets.token_urlsafe(32) if args.desktop else None
                 if args.folder:
                     shelf.select(args.folder)
+                elif args.persistent_cache:
+                    shelf.restore()
                 url = f"http://127.0.0.1:{server.server_port}/"
                 start = f"{url}?session={server.desktop_token}" if server.desktop_token else url
                 print(start, flush=True)
@@ -449,10 +785,10 @@ def main():
 
                     webbrowser.open(url)
                 server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            shelf.close()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                shelf.close()
 
 
 if __name__ == "__main__":

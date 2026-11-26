@@ -170,12 +170,13 @@ def make_tile(doc, board, level, tx, ty, spool=None):
         bands = np.empty((valid_y.size, valid_x.size, doc.preview_channels), dtype=np.uint8)
         with doc.path.open("rb") as original:
             doc.check_source(original)
+            icc = read_exact_at(original.fileno(), *doc.icc) if doc.icc and doc.depth != 32 else None
             if spool:
                 with spool.open("rb") as prepared:
                     read_bands(prepared.fileno(), doc, bands, columns, ys[valid_y], offsets)
             else:
                 read_bands(original.fileno(), doc, bands, columns, ys[valid_y], offsets)
-        colors, alpha = preview_colors(doc, bands)
+        colors, alpha = preview_colors(doc, bands, icc)
         pixels[np.ix_(valid_y, valid_x, np.arange(3))] = colors
         pixels[np.ix_(valid_y, valid_x, [3])] = alpha
     result = io.BytesIO()
@@ -190,7 +191,7 @@ def read_bands(fd, doc, bands, columns, rows, offsets):
             bands[index, :, channel] = read_samples(fd, doc, base + int(row), columns, offsets)
 
 
-def preview_colors(doc, bands):
+def preview_colors(doc, bands, icc):
     colors = bands[:, :, :doc.color_channels]
     alpha = bands[:, :, -1:] if doc.alpha else 255
     if doc.alpha:
@@ -198,10 +199,10 @@ def preview_colors(doc, bands):
         opacity = alpha.astype(np.int32)
         unmatted = (colors.astype(np.int32) + opacity - 255) * 255
         colors = np.clip(unmatted // np.maximum(opacity, 1), 0, 255).astype(np.uint8)
-    if doc.icc and doc.depth != 32:
+    if icc:
         try:
             image = Image.fromarray(colors[:, :, 0] if doc.mode == 1 else colors)
-            profile = ImageCms.ImageCmsProfile(io.BytesIO(doc.icc))
+            profile = ImageCms.ImageCmsProfile(io.BytesIO(icc))
             rgb = ImageCms.profileToProfile(image, profile, ImageCms.createProfile("sRGB"), outputMode="RGB")
             colors = np.asarray(rgb)
         except (OSError, ValueError, ImageCms.PyCMSError):

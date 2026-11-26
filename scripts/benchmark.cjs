@@ -83,9 +83,14 @@ async function main() {
     await page.mouse.move(center.x, center.y);
     const zoomBefore = await page.evaluate(() => viewer.viewport.getZoom(true));
     const overviewZoom = await measure(page, async () => {
-      for (let i = 0; i < 16; i += 1) {
-        await page.mouse.wheel(0, i < 9 ? -115 : 115);
-        await page.waitForTimeout(43);
+      await page.keyboard.down("Alt");
+      try {
+        for (let i = 0; i < 16; i += 1) {
+          await page.mouse.wheel(0, i < 9 ? -115 : 115);
+          await page.waitForTimeout(43);
+        }
+      } finally {
+        await page.keyboard.up("Alt");
       }
       await page.waitForTimeout(220);
     });

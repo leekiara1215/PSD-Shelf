@@ -103,7 +103,7 @@ class Document:
     alpha: bool
     artboards: list
     thumbnail: tuple
-    icc: bytes
+    icc: tuple
     problem: str
     warning: str
 
@@ -270,7 +270,7 @@ def image_resources(reader):
             resource.skip(4)
             real_merged = bool(resource.number("B"))
         if key == 1039 and 0 < size <= MAX_METADATA_BLOCK:
-            icc = resource.read(size)
+            icc = (start, size)
         if key in (1033, 1036) and 28 < size <= MAX_METADATA_BLOCK:
             fmt, width, height, _, _, jpeg_size, _, _ = resource.unpack("6I2H")
             if fmt == 1 and 0 < jpeg_size <= size - 28 and 0 < width * height <= 1_048_576:

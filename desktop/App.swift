@@ -12,6 +12,20 @@ struct PSDShelf {
     }
 }
 
+final class CanvasWebView: WKWebView {
+    override func magnify(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let y = isFlipped ? point.y : bounds.height - point.y
+        Task { @MainActor [weak self] in
+            _ = try? await self?.callAsyncJavaScript(
+                "nativeMagnify(factor, x, y)",
+                arguments: ["factor": max(0.01, 1 + event.magnification), "x": point.x, "y": y],
+                in: nil, contentWorld: .page
+            )
+        }
+    }
+}
+
 final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     private var window: NSWindow!
     private var webView: WKWebView!
@@ -70,15 +84,17 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
     private func configureWindow() {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
+        configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.userContentController.add(self, name: "chooseFolder")
-        webView = WKWebView(frame: .zero, configuration: configuration)
+        configuration.userContentController.add(self, name: "openInPhotoshop")
+        webView = CanvasWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
         webView.isHidden = true
         webView.translatesAutoresizingMaskIntoConstraints = false
 
         startup = NSTextField(wrappingLabelWithString: "正在启动 PSD Shelf…")
         startup.alignment = .center
-        startup.textColor = .white
+        startup.textColor = NSColor(srgbRed: 0.188, green: 0.180, blue: 0.161, alpha: 1)
         startup.font = .systemFont(ofSize: 15, weight: .medium)
         startup.translatesAutoresizingMaskIntoConstraints = false
 
@@ -90,7 +106,7 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
 
         let content = NSView()
         content.wantsLayer = true
-        content.layer?.backgroundColor = NSColor(srgbRed: 0.067, green: 0.078, blue: 0.086, alpha: 1).cgColor
+        content.layer?.backgroundColor = NSColor(srgbRed: 0.973, green: 0.969, blue: 0.953, alpha: 1).cgColor
         content.addSubview(webView)
         content.addSubview(startup)
         content.addSubview(indicator)
@@ -112,6 +128,7 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
             defer: false
         )
         window.title = "PSD Shelf"
+        window.appearance = NSAppearance(named: .aqua)
         window.minSize = NSSize(width: 640, height: 470)
         window.contentView = content
         window.tabbingMode = .disallowed
@@ -126,7 +143,9 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         let process = Process()
         let stdout = Pipe()
         process.executableURL = executable
-        process.arguments = ["--port", "0", "--desktop"]
+        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("PSD Shelf/Library", isDirectory: true)
+        process.arguments = ["--port", "0", "--desktop", "--persistent-cache", cache.path]
         process.standardOutput = stdout
         process.standardError = FileHandle.standardError
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -213,9 +232,39 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        if message.name == "chooseFolder", message.frameInfo.isMainFrame {
+        guard message.frameInfo.isMainFrame else { return }
+        if message.name == "chooseFolder" {
             chooseFolder()
+        } else if message.name == "openInPhotoshop", let path = message.body as? String {
+            openInPhotoshop(path)
         }
+    }
+
+    private func openInPhotoshop(_ path: String) {
+        let file = URL(fileURLWithPath: path).standardizedFileURL
+        guard ["psd", "psb"].contains(file.pathExtension.lowercased()),
+              FileManager.default.isReadableFile(atPath: file.path) else {
+            showAlert("无法打开源文件", "文件已移走或不可读，请先刷新图库。")
+            return
+        }
+        guard let photoshop = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.adobe.Photoshop") else {
+            showAlert("找不到 Adobe Photoshop", "安装 Photoshop 后，可以从画板列表直接打开源文件。")
+            return
+        }
+        Task { @MainActor in
+            do {
+                _ = try await NSWorkspace.shared.open([file], withApplicationAt: photoshop, configuration: .init())
+            } catch {
+                self.showAlert("Photoshop 未能打开文件", error.localizedDescription)
+            }
+        }
+    }
+
+    private func showAlert(_ title: String, _ information: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = information
+        alert.beginSheetModal(for: window, completionHandler: nil)
     }
 
     @objc private func chooseFolder() {
@@ -253,6 +302,7 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "chooseFolder")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "openInPhotoshop")
         guard let server, server.isRunning else { return .terminateNow }
         quitting = true
         server.terminate()

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light">
   <title>PSD Shelf</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
@@ -16,32 +16,48 @@
     <form class="folder-form" id="folder-form">
       <label class="sr-only" for="folder">文件夹路径</label>
       <input id="folder" placeholder="输入本地文件夹路径" autocomplete="off" spellcheck="false">
-      <button id="scan" type="submit">扫描</button>
+      <button id="scan" type="submit">打开路径</button>
+      <button id="refresh" type="button" disabled title="检查新增、修改和删除的文件">刷新</button>
       <button class="primary" id="choose" type="button">选取文件夹</button>
     </form>
   </header>
   <div class="workspace">
     <aside class="sidebar" aria-label="文件和画板">
-      <div class="sidebar-heading"><h2>文件</h2><span id="counts"></span></div>
+      <div class="sidebar-heading"><h2>全部画板</h2><span id="counts"></span></div>
+      <input class="board-search" id="board-search" type="search" placeholder="搜索画板或文件" aria-label="搜索画板或文件">
       <div class="documents" id="documents"></div>
       <section class="metrics" aria-label="所选文件的预览状态">
         <h2>预览状态</h2>
-        <div id="details" aria-live="polite">选择一个文件查看预览状态</div>
+        <div id="details" aria-live="polite">选择画板查看预览状态</div>
+        <button id="open-photoshop" class="primary photoshop" type="button" hidden>在 Photoshop 中打开</button>
       </section>
     </aside>
     <main class="stage" id="stage" aria-label="画板画布">
-      <div id="board-backgrounds" aria-hidden="true"></div>
-      <div id="viewer" aria-label="拖动平移，滚轮缩放"></div>
-      <div id="board-labels" aria-hidden="true"></div>
+      <canvas id="board-backgrounds" aria-hidden="true"></canvas>
+      <div id="viewer" aria-label="画板浏览。空格拖动，双指滑动，Option 滚轮缩放"></div>
       <div class="empty" id="empty">
         <div class="empty-icon" aria-hidden="true"><i></i><i></i><i></i></div>
         <h2>打开设计文件夹</h2>
         <p>把 PSD 和 PSB 的画板放在一张画布上浏览。</p>
         <button class="primary" id="choose-empty" type="button">选取文件夹</button>
       </div>
+      <div class="scan-progress" id="scan-progress" hidden>
+        <div class="scan-animation" aria-hidden="true">
+          <video id="scan-cat" width="840" height="412" muted loop playsinline preload="none" tabindex="-1"></video>
+        </div>
+        <div class="scan-progress-body">
+          <div class="scan-progress-text"><strong id="scan-title"></strong><span id="scan-count" role="status"></span></div>
+          <progress id="scan-meter" aria-label="索引进度"></progress>
+        </div>
+      </div>
       <p id="notice" class="notice" role="status" hidden></p>
       <div class="stage-footer">
-        <span class="gestures">拖动平移 · 滚轮缩放</span>
+        <div class="canvas-tools" aria-label="画布工具">
+          <button type="button" id="select-tool" title="选择 (V)">选择</button>
+          <button type="button" id="hand-tool" title="抓手 (H) · 按住空格临时切换">抓手</button>
+          <button type="button" id="zoom-tool" title="缩放 (Z) · 左右拖动，Option 点击缩小">缩放</button>
+          <label title="切换滚轮和触控板滚动的默认行为"><input type="checkbox" id="wheel-zoom"> 滚轮缩放</label>
+        </div>
         <div class="zoom" aria-label="画布缩放">
           <button type="button" id="zoom-out" aria-label="缩小">−</button>
           <button type="button" id="zoom-number" aria-label="原始大小" title="原始大小">100%</button>
