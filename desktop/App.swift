@@ -1,0 +1,261 @@
+import AppKit
+import WebKit
+
+@main
+struct PSDShelf {
+    static func main() {
+        let application = NSApplication.shared
+        let delegate = ShelfApp()
+        application.delegate = delegate
+        application.setActivationPolicy(.regular)
+        withExtendedLifetime(delegate) { application.run() }
+    }
+}
+
+final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler {
+    private var window: NSWindow!
+    private var webView: WKWebView!
+    private var startup: NSTextField!
+    private var indicator: NSProgressIndicator!
+    private var openItem: NSMenuItem!
+    private var server: Process?
+    private var output: Pipe?
+    private var startupData = Data()
+    private var serverURL: URL?
+    private var ready = false
+    private var panel: NSOpenPanel?
+    private var quitting = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        configureMenus()
+        configureWindow()
+        startBackend()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func configureMenus() {
+        let bar = NSMenu()
+        let app = NSMenuItem()
+        app.submenu = NSMenu()
+        app.submenu?.addItem(withTitle: "关于 PSD Shelf", action: #selector(showAbout), keyEquivalent: "").target = self
+        app.submenu?.addItem(.separator())
+        app.submenu?.addItem(withTitle: "退出 PSD Shelf", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        bar.addItem(app)
+
+        let file = NSMenuItem()
+        file.submenu = NSMenu(title: "文件")
+        openItem = file.submenu?.addItem(withTitle: "选取文件夹…", action: #selector(chooseFolder), keyEquivalent: "o")
+        openItem.target = self
+        openItem.isEnabled = false
+        file.submenu?.autoenablesItems = false
+        file.submenu?.addItem(.separator())
+        let close = file.submenu?.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        close?.isEnabled = true
+        bar.addItem(file)
+
+        let edit = NSMenuItem()
+        edit.submenu = NSMenu(title: "编辑")
+        edit.submenu?.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.submenu?.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.submenu?.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.submenu?.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        bar.addItem(edit)
+        NSApp.mainMenu = bar
+    }
+
+    @objc private func showAbout() {
+        NSApp.orderFrontStandardAboutPanel(options: [.version: Bundle.main.object(forInfoDictionaryKey: "PSDReleaseVersion") ?? "0.1.0"])
+    }
+
+    private func configureWindow() {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.userContentController.add(self, name: "chooseFolder")
+        webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = self
+        webView.isHidden = true
+        webView.translatesAutoresizingMaskIntoConstraints = false
+
+        startup = NSTextField(wrappingLabelWithString: "正在启动 PSD Shelf…")
+        startup.alignment = .center
+        startup.textColor = .white
+        startup.font = .systemFont(ofSize: 15, weight: .medium)
+        startup.translatesAutoresizingMaskIntoConstraints = false
+
+        indicator = NSProgressIndicator()
+        indicator.style = .spinning
+        indicator.controlSize = .small
+        indicator.translatesAutoresizingMaskIntoConstraints = false
+        indicator.startAnimation(nil)
+
+        let content = NSView()
+        content.wantsLayer = true
+        content.layer?.backgroundColor = NSColor(srgbRed: 0.067, green: 0.078, blue: 0.086, alpha: 1).cgColor
+        content.addSubview(webView)
+        content.addSubview(startup)
+        content.addSubview(indicator)
+        NSLayoutConstraint.activate([
+            webView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            webView.topAnchor.constraint(equalTo: content.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            startup.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            startup.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            startup.widthAnchor.constraint(lessThanOrEqualToConstant: 540),
+            indicator.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            indicator.bottomAnchor.constraint(equalTo: startup.topAnchor, constant: -16)
+        ])
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1220, height: 800),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "PSD Shelf"
+        window.minSize = NSSize(width: 640, height: 470)
+        window.contentView = content
+        window.tabbingMode = .disallowed
+        window.setFrameAutosaveName("Shelf")
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func startBackend() {
+        let executable = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/psd-shelf-backend.app/Contents/MacOS/psd-shelf-backend")
+        let process = Process()
+        let stdout = Pipe()
+        process.executableURL = executable
+        process.arguments = ["--port", "0", "--desktop"]
+        process.standardOutput = stdout
+        process.standardError = FileHandle.standardError
+        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let bytes = handle.availableData
+            DispatchQueue.main.async { self?.receivedStartup(bytes) }
+        }
+        process.terminationHandler = { [weak self] process in
+            DispatchQueue.main.async { self?.backendExited(process.terminationStatus) }
+        }
+        do {
+            try process.run()
+            server = process
+            output = stdout
+        } catch {
+            stdout.fileHandleForReading.readabilityHandler = nil
+            showFailure("无法启动预览服务。\n\(error.localizedDescription)")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+            guard let self, self.serverURL == nil, self.server?.isRunning == true else { return }
+            self.showFailure("预览服务启动超时。请退出并重新打开 PSD Shelf。")
+            self.server?.terminate()
+        }
+    }
+
+    private func receivedStartup(_ bytes: Data) {
+        guard !bytes.isEmpty, serverURL == nil, !quitting else { return }
+        startupData.append(bytes)
+        guard let newline = startupData.firstIndex(of: 10) else { return }
+        let line = String(decoding: startupData[..<newline], as: UTF8.self)
+        startupData.removeAll()
+        guard let url = URL(string: line), url.scheme == "http",
+              url.host == "127.0.0.1", url.port != nil else {
+            showFailure("预览服务返回了无效地址。请退出并重新打开 PSD Shelf。")
+            return
+        }
+        serverURL = url
+        webView.load(URLRequest(url: url))
+    }
+
+    private func backendExited(_ status: Int32) {
+        output?.fileHandleForReading.readabilityHandler = nil
+        output = nil
+        server = nil
+        if quitting {
+            NSApp.reply(toApplicationShouldTerminate: true)
+        } else if startup.stringValue == "正在启动 PSD Shelf…" || ready {
+            showFailure("预览服务已退出（\(status)）。请退出并重新打开 PSD Shelf。")
+        }
+    }
+
+    private func showFailure(_ message: String) {
+        ready = false
+        openItem.isEnabled = false
+        webView.isHidden = true
+        startup.stringValue = message
+        startup.isHidden = false
+        indicator.stopAnimation(nil)
+        indicator.isHidden = true
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard !quitting else { return }
+        ready = true
+        openItem.isEnabled = true
+        startup.isHidden = true
+        indicator.stopAnimation(nil)
+        indicator.isHidden = true
+        webView.isHidden = false
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard !quitting else { return }
+        showFailure("无法打开本地预览。\n\(error.localizedDescription)")
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = action.request.url, let serverURL,
+              url.scheme == "http", url.host == serverURL.host, url.port == serverURL.port else {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "chooseFolder", message.frameInfo.isMainFrame {
+            chooseFolder()
+        }
+    }
+
+    @objc private func chooseFolder() {
+        guard ready, panel == nil else { return }
+        let picker = NSOpenPanel()
+        picker.title = "选取 PSD 和 PSB 所在文件夹"
+        picker.prompt = "选取"
+        picker.canChooseFiles = false
+        picker.canChooseDirectories = true
+        picker.allowsMultipleSelection = false
+        if let lastFolder = UserDefaults.standard.string(forKey: "lastFolder"),
+           FileManager.default.fileExists(atPath: lastFolder) {
+            picker.directoryURL = URL(fileURLWithPath: lastFolder, isDirectory: true)
+        }
+        panel = picker
+        picker.beginSheetModal(for: window) { [weak self] result in
+            guard let self else { return }
+            self.panel = nil
+            guard result == .OK, let path = picker.url?.path else { return }
+            UserDefaults.standard.set(path, forKey: "lastFolder")
+            Task { @MainActor in
+                do {
+                    _ = try await self.webView.callAsyncJavaScript(
+                        "await scan(path)", arguments: ["path": path], in: nil, contentWorld: .page
+                    )
+                } catch {
+                    let alert = NSAlert(error: error)
+                    _ = await alert.beginSheetModal(for: self.window)
+                }
+            }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "chooseFolder")
+        guard let server, server.isRunning else { return .terminateNow }
+        quitting = true
+        server.terminate()
+        return .terminateLater
+    }
+}

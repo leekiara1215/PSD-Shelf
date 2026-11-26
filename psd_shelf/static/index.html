@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>PSD Shelf</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/vendor/openseadragon.min.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="toolbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span><h1>PSD Shelf</h1></div>
+    <form class="folder-form" id="folder-form">
+      <label class="sr-only" for="folder">文件夹路径</label>
+      <input id="folder" placeholder="输入本地文件夹路径" autocomplete="off" spellcheck="false">
+      <button id="scan" type="submit">扫描</button>
+      <button class="primary" id="choose" type="button">选取文件夹</button>
+    </form>
+  </header>
+  <div class="workspace">
+    <aside class="sidebar" aria-label="文件和画板">
+      <div class="sidebar-heading"><h2>文件</h2><span id="counts"></span></div>
+      <div class="documents" id="documents"></div>
+      <section class="metrics" aria-label="所选文件的预览状态">
+        <h2>预览状态</h2>
+        <div id="details" aria-live="polite">选择一个文件查看预览状态</div>
+      </section>
+    </aside>
+    <main class="stage" id="stage" aria-label="画板画布">
+      <div id="board-backgrounds" aria-hidden="true"></div>
+      <div id="viewer" aria-label="拖动平移，滚轮缩放"></div>
+      <div id="board-labels" aria-hidden="true"></div>
+      <div class="empty" id="empty">
+        <div class="empty-icon" aria-hidden="true"><i></i><i></i><i></i></div>
+        <h2>打开设计文件夹</h2>
+        <p>把 PSD 和 PSB 的画板放在一张画布上浏览。</p>
+        <button class="primary" id="choose-empty" type="button">选取文件夹</button>
+      </div>
+      <p id="notice" class="notice" role="status" hidden></p>
+      <div class="stage-footer">
+        <span class="gestures">拖动平移 · 滚轮缩放</span>
+        <div class="zoom" aria-label="画布缩放">
+          <button type="button" id="zoom-out" aria-label="缩小">−</button>
+          <button type="button" id="zoom-number" aria-label="原始大小" title="原始大小">100%</button>
+          <button type="button" id="zoom-in" aria-label="放大">+</button>
+          <button type="button" id="fit" title="适合窗口">总览</button>
+        </div>
+      </div>
+    </main>
+  </div>
+  <dialog id="folder-picker" aria-labelledby="picker-title">
+    <div class="picker-header">
+      <h2 id="picker-title">选取文件夹</h2>
+      <button type="button" id="picker-up">上一级</button>
+    </div>
+    <p class="picker-path" id="picker-path"></p>
+    <div id="picker-list" aria-label="子文件夹"></div>
+    <p id="picker-error" role="alert" hidden></p>
+    <div class="picker-actions">
+      <button type="button" id="picker-cancel">取消</button>
+      <button type="button" class="primary" id="picker-confirm">选取此文件夹</button>
+    </div>
+  </dialog>
+</body>
+</html>
