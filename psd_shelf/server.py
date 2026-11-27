@@ -149,7 +149,7 @@ class Shelf:
 
     def restore(self):
         folder = self.store.setting("folder")
-        if not folder:
+        if not os.path.isdir(folder):
             return
         entries = {}
         for name, record in self.store.records(folder).items():
@@ -302,6 +302,9 @@ class Shelf:
     def save_wheel_zoom(self, enabled):
         self.store.save_setting("wheel_zoom", "on" if enabled else "off")
         self.wheel_zoom = enabled
+
+    def folder_history(self):
+        return [folder for folder in self.store.folder_history() if os.path.isdir(folder)]
 
     def statuses(self, wanted=None):
         with self.lock:
@@ -568,6 +571,8 @@ class Handler(BaseHTTPRequestHandler):
         path = target.path
         if path == "/api/catalog":
             self.json(self.server.shelf.snapshot())
+        elif path == "/api/folder-history":
+            self.json(self.server.shelf.folder_history())
         elif path == "/api/scan":
             key = parse_qs(target.query).get("id", [""])[0]
             job = self.server.shelf.scan_progress(key)
@@ -690,11 +695,19 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise FormatError("请求格式无效")
-            if self.path in ("/api/folder", "/api/scan"):
+            if self.path in ("/api/folder", "/api/scan", "/api/open-folder"):
                 if not isinstance(data.get("folder"), str) or not data["folder"].strip():
                     raise FormatError("请输入文件夹路径")
                 if self.path == "/api/scan":
                     self.json(shelf.start_scan(data["folder"]), 202)
+                elif self.path == "/api/open-folder":
+                    directory = Path(data["folder"]).expanduser().absolute()
+                    if not os.path.isdir(directory):
+                        raise FormatError("文件夹不存在或无法访问")
+                    command = ["/usr/bin/open", "-b", "com.apple.finder"] if sys.platform == "darwin" else ["xdg-open"]
+                    if subprocess.run([*command, str(directory)], capture_output=True).returncode:
+                        raise FormatError("系统文件管理器未能打开文件夹")
+                    self.json({})
                 else:
                     self.json(shelf.select(data["folder"]))
             elif self.path == "/api/folders":

@@ -21,9 +21,13 @@
   <header class="toolbar" inert>
     <div class="brand"><span class="brand-mark" aria-hidden="true"></span><h1>PSD Shelf</h1></div>
     <form class="folder-form" id="folder-form">
-      <label class="sr-only" for="folder">文件夹路径</label>
-      <input id="folder" placeholder="输入本地文件夹路径" autocomplete="off" spellcheck="false">
-      <button id="scan" type="submit">打开路径</button>
+      <div class="folder-field" id="folder-field">
+        <label class="sr-only" for="folder">文件夹路径，按回车切换</label>
+        <input id="folder" placeholder="输入文件夹路径，按回车切换" title="输入路径后按回车切换" autocomplete="off" spellcheck="false">
+        <button id="folder-history-toggle" type="button" aria-label="历史路径" title="历史路径" aria-expanded="false" aria-controls="folder-history"></button>
+        <div class="folder-history" id="folder-history" role="group" aria-label="最近访问的文件夹" hidden></div>
+      </div>
+      <button id="open-folder" type="button" title="在系统文件管理器中打开" disabled>打开路径</button>
       <button id="refresh" type="button" disabled title="检查新增、修改和删除的文件">刷新</button>
       <button class="primary" id="choose" type="button">选取文件夹</button>
     </form>

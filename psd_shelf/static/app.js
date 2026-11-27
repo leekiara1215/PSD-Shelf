@@ -8,6 +8,10 @@ const backgrounds = byId("board-backgrounds");
 const context = backgrounds.getContext("2d");
 const documentList = byId("documents");
 const details = byId("details");
+const folderInput = byId("folder");
+const openFolderButton = byId("open-folder");
+const historyToggle = byId("folder-history-toggle");
+const historyList = byId("folder-history");
 const picker = byId("folder-picker");
 const scanCat = byId("scan-cat");
 const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -55,6 +59,7 @@ let listFrame = 0;
 let requestTimer;
 let noticeTimer;
 let scanning = false;
+let historyRequest;
 let pollBusy = false;
 let pickerDirectory = null;
 let pickerRequest = 0;
@@ -209,7 +214,8 @@ function setCatalog(catalog) {
   });
   docsById = new Map(documents.map(doc => [doc.id, doc]));
   folder = catalog.folder;
-  byId("folder").value = folder;
+  folderInput.value = folder;
+  openFolderButton.disabled = !folder;
   byId("refresh").disabled = !folder;
   const sceneChanged = !sameFolder || previous.size !== documents.length ||
     documents.some(doc => previous.get(doc.name) !== doc);
@@ -738,7 +744,8 @@ function renderScan(job) {
 async function scan(path, { background = false } = {}) {
   if (scanning || !path) return;
   scanning = true;
-  const controls = [byId("scan"), byId("choose"), byId("choose-empty"), byId("refresh")];
+  closeFolderHistory();
+  const controls = [historyToggle, byId("choose"), byId("choose-empty"), byId("refresh")];
   for (const control of controls) control.disabled = true;
   renderScan({ phase: "discovering", total: 0 });
   try {
@@ -762,6 +769,46 @@ async function scan(path, { background = false } = {}) {
     renderScan(null);
     for (const control of controls) control.disabled = false;
     byId("refresh").disabled = !folder;
+  }
+}
+
+function closeFolderHistory() {
+  historyRequest?.abort();
+  historyRequest = null;
+  historyList.hidden = true;
+  historyToggle.setAttribute("aria-expanded", "false");
+}
+
+async function showFolderHistory() {
+  const request = new AbortController();
+  historyRequest = request;
+  const status = document.createElement("p");
+  status.setAttribute("role", "status");
+  status.textContent = "正在读取历史路径…";
+  historyList.replaceChildren(status);
+  historyList.hidden = false;
+  historyToggle.setAttribute("aria-expanded", "true");
+  try {
+    const paths = await api("/api/folder-history", undefined, request.signal);
+    if (request.signal.aborted) return;
+    if (!paths.length) {
+      status.textContent = "暂无可用的历史路径";
+      return;
+    }
+    const buttons = paths.map(path => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = path;
+      if (path === folder) button.setAttribute("aria-current", "true");
+      button.addEventListener("click", () => {
+        folderInput.focus();
+        scan(path);
+      });
+      return button;
+    });
+    historyList.replaceChildren(...buttons);
+  } catch (error) {
+    if (!request.signal.aborted) status.textContent = error.message;
   }
 }
 
@@ -1062,9 +1109,36 @@ byId("open-photoshop").addEventListener("click", async () => {
   }
 });
 
+const folderField = byId("folder-field");
+const enteredFolder = () => folderInput.value === folder ? folder : folderInput.value.trim();
+folderInput.addEventListener("input", () => { openFolderButton.disabled = !enteredFolder(); });
+historyToggle.addEventListener("click", () => {
+  if (historyList.hidden) showFolderHistory();
+  else closeFolderHistory();
+});
+for (const eventName of ["pointerdown", "focusin"]) {
+  document.addEventListener(eventName, event => {
+    if (!historyList.hidden && !folderField.contains(event.target)) closeFolderHistory();
+  });
+}
+folderField.addEventListener("keydown", event => {
+  if (event.key !== "Escape" || historyList.hidden) return;
+  event.preventDefault();
+  historyToggle.focus();
+  closeFolderHistory();
+});
+openFolderButton.addEventListener("click", async () => {
+  const path = enteredFolder();
+  if (!path) return;
+  try {
+    await api("/api/open-folder", { folder: path });
+  } catch (error) {
+    notice(error.message);
+  }
+});
 byId("folder-form").addEventListener("submit", event => {
   event.preventDefault();
-  scan(byId("folder").value.trim());
+  scan(enteredFolder());
 });
 byId("choose").addEventListener("click", openPicker);
 byId("choose-empty").addEventListener("click", openPicker);

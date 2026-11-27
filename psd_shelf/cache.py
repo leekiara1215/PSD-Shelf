@@ -48,11 +48,17 @@ class CacheStore:
         self.previews = self.directory / "previews-v1.sqlite3"
         with self.transaction(self.index) as db:
             db.execute("PRAGMA journal_mode=WAL")
+            db.execute("BEGIN")
             db.execute("""CREATE TABLE IF NOT EXISTS documents (
                 folder TEXT, name TEXT, revision TEXT, metadata TEXT, error TEXT,
                 PRIMARY KEY(folder, name)
             )""")
             db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'folder_history'").fetchone():
+                db.execute("CREATE TABLE folder_history (folder TEXT NOT NULL UNIQUE)")
+                db.execute("INSERT INTO folder_history SELECT DISTINCT folder FROM documents ORDER BY folder DESC")
+                db.execute("""INSERT OR REPLACE INTO folder_history
+                    SELECT value FROM settings WHERE key = 'folder' AND value != ''""")
         with self.transaction(self.previews) as db:
             db.execute("PRAGMA auto_vacuum=INCREMENTAL")
             db.execute("PRAGMA journal_mode=WAL")
@@ -84,6 +90,10 @@ class CacheStore:
             ).fetchall()
         return {name: (revision, metadata, error) for name, revision, metadata, error in records}
 
+    def folder_history(self):
+        with self.transaction(self.index) as db:
+            return [folder for (folder,) in db.execute("SELECT folder FROM folder_history ORDER BY rowid DESC")]
+
     def save_scan(self, folder, changed, removed):
         with self.transaction(self.index) as db:
             db.executemany("DELETE FROM documents WHERE folder = ? AND name = ?",
@@ -93,6 +103,7 @@ class CacheStore:
                 revision = excluded.revision, metadata = excluded.metadata, error = excluded.error""",
                            ((folder, name, *record) for name, record in changed.items()))
             db.execute("INSERT OR REPLACE INTO settings VALUES ('folder', ?)", (folder,))
+            db.execute("INSERT OR REPLACE INTO folder_history VALUES (?)", (folder,))
 
     def tile(self, key):
         now = int(time.time())

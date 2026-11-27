@@ -68,7 +68,7 @@ async function main() {
     }, 200);
     await page.locator("#folder").fill(path.resolve(folder));
     await page.evaluate(() => { window.selectionStarted = performance.now(); });
-    await page.locator("#scan").click();
+    await page.locator("#folder").press("Enter");
     await page.waitForFunction(() => boards.length === 2 && boards.every(board => board.overviewAt !== null),
       null, { timeout: 120000 });
     const startup = await page.evaluate(() => ({
