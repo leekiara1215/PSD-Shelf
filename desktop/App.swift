@@ -125,7 +125,7 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
             startupError.widthAnchor.constraint(lessThanOrEqualToConstant: 540)
         ])
         if let page = Bundle.main.url(forResource: "startup", withExtension: "html") {
-            splash.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+            splash.loadFileURL(page, allowingReadAccessTo: page)
         }
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1220, height: 800),

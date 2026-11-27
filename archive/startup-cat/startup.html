@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>正在打开 PSD Shelf</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+      color: #282f24;
+      background: #f8f7f3;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100dvh; display: grid; place-items: center; }
+    body::before {
+      content: ""; position: fixed; inset: 0; pointer-events: none;
+      background: radial-gradient(circle, #858568 0.8px, transparent 1px) center / 22px 22px;
+      opacity: .37;
+      mask-image: radial-gradient(ellipse 56% 58% at 50% 42%, #000 12%, transparent 90%);
+    }
+    .splash { position: relative; text-align: center; padding: 20px 16px 36px; }
+    .artwork {
+      position: relative; width: min(296px, 88vw, 80dvh); aspect-ratio: 296 / 208;
+      margin: 0 auto 19px;
+    }
+    .artwork::before {
+      content: ""; position: absolute; inset: 8px 12px;
+      background: radial-gradient(ellipse, #e0e7d1 0%, #e7e9db80 45%, transparent 72%);
+    }
+    .artboard { position: absolute; width: 46%; aspect-ratio: 136 / 155; }
+    .back {
+      left: 16%; top: 14%; transform: rotate(-13deg);
+      display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 26px 1fr;
+      gap: 7px; padding: 13px; border: 1px solid #bbbea9; border-radius: 13px;
+      background: #fdfcf6; box-shadow: 0 12px 26px #333b2620;
+    }
+    .back i { border: 1px solid #c9cebb; border-radius: 4px; background: #e9eddf; }
+    .back i:first-child { grid-column: span 2; background: #e0e6d3; }
+    .front {
+      left: 38%; top: 13%; transform: rotate(10deg);
+      display: grid; grid-template-columns: 5fr 4fr; grid-template-rows: 3fr 2fr; gap: 6px;
+      padding: 16px 12px 12px; border: 1px solid #627451; border-radius: 13px;
+      background: linear-gradient(145deg, #44553a, #273122 74%);
+      box-shadow: 0 18px 32px #303e2a42, 0 1px 0 #ffffff22 inset;
+    }
+    .front i { position: relative; overflow: hidden; border-radius: 5px; }
+    .front i:first-child {
+      grid-row: span 2;
+      background: radial-gradient(circle 10px at 67% 26%, #faf6d6 95%, transparent),
+        linear-gradient(156deg, transparent 63%, #5f7946 64%),
+        linear-gradient(32deg, #92a86d 0 40%, #cfe49b 41% 68%, #ddebaf 69%);
+    }
+    .front i:nth-child(2) {
+      background: repeating-radial-gradient(circle at 100% 100%, #677f55 0 5px, #9bb67a 6px 11px);
+    }
+    .front i:last-child {
+      background: linear-gradient(135deg, #efe2af 0 49%, #d4bf82 51%);
+    }
+    .guide {
+      position: absolute; left: 45%; top: 23%; width: 43%; aspect-ratio: 127 / 143;
+      border: 1px dashed #839175; border-radius: 9px; transform: rotate(10deg); opacity: .7;
+    }
+    .cross {
+      position: absolute; width: 13px; height: 13px;
+      background: linear-gradient(#828f76, #828f76) center / 1px 100% no-repeat,
+        linear-gradient(#828f76, #828f76) center / 100% 1px no-repeat;
+    }
+    .cross:first-child { top: 10%; left: 11%; }
+    .cross:nth-child(2) { bottom: 12%; right: 4%; }
+    h1 { margin: 0; font-size: clamp(34px, 5vw, 46px); font-weight: 740; letter-spacing: -.055em; line-height: 1.08; }
+    .status { margin: 13px 0 18px; color: #5b6454; font-size: 13px; letter-spacing: .04em; }
+    .progress {
+      width: 152px; height: 4px; margin: 0 auto; overflow: hidden;
+      border-radius: 99px; background: #e1e5d8;
+    }
+    .progress::after {
+      content: ""; display: block; width: 54px; height: 100%; border-radius: inherit;
+      background: #667d55; animation: loading 1.55s cubic-bezier(.55, .05, .4, .95) infinite;
+    }
+    @keyframes loading { from { transform: translateX(-100%); } to { transform: translateX(152px); } }
+
+    .walker {
+      --distance: clamp(26px, 7vw, 90px);
+      --stroll-cycle: 10s;
+      position: fixed; right: clamp(12px, 2.8vw, 34px); bottom: clamp(10px, 2.8vh, 24px);
+      width: clamp(64px, 8vw, 104px); pointer-events: none;
+      animation: stroll var(--stroll-cycle) linear infinite;
+    }
+    .walker::before {
+      content: ""; position: absolute; inset: auto 12% 0; height: 13%;
+      background: radial-gradient(ellipse, #514b3824, transparent 70%);
+    }
+    .cat {
+      position: relative; display: block; aspect-ratio: 8 / 5;
+      background: url("./assets/maomao-profile-walk.webp") left center / 600% 100% no-repeat;
+      animation: footsteps 1.35s steps(6, end) infinite, direction var(--stroll-cycle) steps(1, end) infinite;
+    }
+    @keyframes stroll {
+      0%, 100% { transform: translateX(0); }
+      49%, 51% { transform: translateX(calc(-1 * var(--distance))); }
+    }
+    /* Six frames occupy 0% through 100% in 20% increments. The loop resets at 120%. */
+    @keyframes footsteps { to { background-position-x: 120%; } }
+    @keyframes direction { 50%, 100% { transform: scaleX(-1); } }
+    @media (max-height: 390px) {
+      .splash { padding-block: 8px 16px; }
+      .artwork { width: min(275px, 84vw, 72dvh); margin-bottom: 8px; }
+    }
+    @media (max-width: 330px) {
+      .splash { padding-inline: 0; }
+      .walker { --distance: 20px; width: 58px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .walker, .cat, .progress::after { animation: none; }
+      .progress::after { transform: translateX(49px); }
+    }
+  </style>
+</head>
+<body>
+  <main class="splash">
+    <div class="artwork" aria-hidden="true">
+      <span class="cross"></span><span class="cross"></span>
+      <span class="guide"></span>
+      <div class="artboard back"><i></i><i></i><i></i></div>
+      <div class="artboard front"><i></i><i></i><i></i></div>
+    </div>
+    <h1>PSD Shelf</h1>
+    <p class="status" role="status">正在打开素材库…</p>
+    <div class="progress" aria-hidden="true"></div>
+  </main>
+  <div class="walker" aria-hidden="true"><span class="cat"></span></div>
+</body>
+</html>

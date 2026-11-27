@@ -1,0 +1,22 @@
+{
+  "clips": {
+    "scan": {
+      "file": "scan.webp",
+      "frames": 12,
+      "fps": 8,
+      "loop": true
+    },
+    "success": {
+      "file": "success.webp",
+      "frames": 9,
+      "fps": 10,
+      "loop": false
+    },
+    "attention": {
+      "file": "attention.webp",
+      "frames": 11,
+      "fps": 10,
+      "loop": false
+    }
+  }
+}

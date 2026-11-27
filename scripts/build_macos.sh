@@ -28,8 +28,6 @@ mkdir -p "$build" "$dist" "$contents"/{MacOS,Resources,Helpers}
 ditto "$build/backend/psd-shelf-backend.app" "$contents/Helpers/psd-shelf-backend.app"
 cp desktop/Info.plist "$contents/Info.plist"
 cp psd_shelf/static/startup.html "$contents/Resources/startup.html"
-mkdir -p "$contents/Resources/assets"
-cp psd_shelf/static/assets/maomao-profile-walk.webp "$contents/Resources/assets/"
 xcrun swiftc -O -parse-as-library -target arm64-apple-macosx14.0 \
     desktop/App.swift -o "$contents/MacOS/PSD Shelf"
 xcrun swift desktop/Icon.swift "$build/AppIcon.png"

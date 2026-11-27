@@ -1,0 +1,22 @@
+{
+  "clips": {
+    "idle-breathe": {
+      "file": "idle-breathe.webp",
+      "frames": 8,
+      "fps": 3,
+      "loop": true
+    },
+    "idle-blink": {
+      "file": "idle-blink.webp",
+      "frames": 5,
+      "fps": 12,
+      "loop": false
+    },
+    "idle-stretch": {
+      "file": "idle-stretch.webp",
+      "frames": 12,
+      "fps": 8,
+      "loop": false
+    }
+  }
+}

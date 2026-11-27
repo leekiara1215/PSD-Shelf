@@ -81,40 +81,15 @@
     }
     @keyframes loading { from { transform: translateX(-100%); } to { transform: translateX(152px); } }
 
-    .walker {
-      --distance: clamp(26px, 7vw, 90px);
-      --stroll-cycle: 10s;
-      position: fixed; right: clamp(12px, 2.8vw, 34px); bottom: clamp(10px, 2.8vh, 24px);
-      width: clamp(64px, 8vw, 104px); pointer-events: none;
-      animation: stroll var(--stroll-cycle) linear infinite;
-    }
-    .walker::before {
-      content: ""; position: absolute; inset: auto 12% 0; height: 13%;
-      background: radial-gradient(ellipse, #514b3824, transparent 70%);
-    }
-    .cat {
-      position: relative; display: block; aspect-ratio: 8 / 5;
-      background: url("./assets/maomao-profile-walk.webp") left center / 600% 100% no-repeat;
-      animation: footsteps 1.35s steps(6, end) infinite, direction var(--stroll-cycle) steps(1, end) infinite;
-    }
-    @keyframes stroll {
-      0%, 100% { transform: translateX(0); }
-      49%, 51% { transform: translateX(calc(-1 * var(--distance))); }
-    }
-    /* Six frames occupy 0% through 100% in 20% increments. The loop resets at 120%. */
-    @keyframes footsteps { to { background-position-x: 120%; } }
-    @keyframes direction { 50%, 100% { transform: scaleX(-1); } }
     @media (max-height: 390px) {
       .splash { padding-block: 8px 16px; }
       .artwork { width: min(275px, 84vw, 72dvh); margin-bottom: 8px; }
     }
     @media (max-width: 330px) {
       .splash { padding-inline: 0; }
-      .walker { --distance: 20px; width: 58px; }
     }
     @media (prefers-reduced-motion: reduce) {
-      .walker, .cat, .progress::after { animation: none; }
-      .progress::after { transform: translateX(49px); }
+      .progress::after { animation: none; transform: translateX(49px); }
     }
   </style>
 </head>
@@ -130,6 +105,5 @@
     <p class="status" role="status">正在打开素材库…</p>
     <div class="progress" aria-hidden="true"></div>
   </main>
-  <div class="walker" aria-hidden="true"><span class="cat"></span></div>
 </body>
 </html>

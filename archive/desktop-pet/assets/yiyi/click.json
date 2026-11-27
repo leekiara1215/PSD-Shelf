@@ -1,0 +1,10 @@
+{
+  "clips": {
+    "click": {
+      "file": "click.webp",
+      "frames": 7,
+      "fps": 15,
+      "loop": false
+    }
+  }
+}
