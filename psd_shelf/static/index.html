@@ -11,7 +11,14 @@
   <script defer src="/app.js"></script>
 </head>
 <body>
-  <header class="toolbar">
+  <div class="startup-screen" id="startup-screen">
+    <iframe src="/startup.html" title="PSD Shelf 启动状态" tabindex="-1"></iframe>
+    <div class="startup-error" id="startup-error" hidden>
+      <p role="alert">无法载入 PSD Shelf。</p>
+      <a class="primary" href="/">重新加载</a>
+    </div>
+  </div>
+  <header class="toolbar" inert>
     <div class="brand"><span class="brand-mark" aria-hidden="true"></span><h1>PSD Shelf</h1></div>
     <form class="folder-form" id="folder-form">
       <label class="sr-only" for="folder">文件夹路径</label>
@@ -21,7 +28,7 @@
       <button class="primary" id="choose" type="button">选取文件夹</button>
     </form>
   </header>
-  <div class="workspace">
+  <div class="workspace" inert>
     <aside class="sidebar" aria-label="文件和画板">
       <div class="sidebar-heading"><h2>全部画板</h2><span id="counts"></span></div>
       <input class="board-search" id="board-search" type="search" placeholder="搜索画板或文件" aria-label="搜索画板或文件">
@@ -80,5 +87,14 @@
       <button type="button" class="primary" id="picker-confirm">选取此文件夹</button>
     </div>
   </dialog>
+  <script>
+    document.addEventListener("DOMContentLoaded", () => {
+      const startup = document.getElementById("startup-screen");
+      if (!startup || startup.dataset.started) return;
+      startup.querySelector("iframe").hidden = true;
+      document.getElementById("startup-error").hidden = false;
+      window.webkit?.messageHandlers?.shelfStartup?.postMessage("failed");
+    });
+  </script>
 </body>
 </html>

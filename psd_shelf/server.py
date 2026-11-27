@@ -584,8 +584,10 @@ class Handler(BaseHTTPRequestHandler):
         else:
             assets = {
                 "/": "index.html", "/app.js": "app.js", "/style.css": "style.css",
+                "/startup.html": "startup.html",
                 "/vendor/openseadragon.min.js": "vendor/openseadragon.min.js",
                 "/assets/maomao-wait.png": "assets/maomao-wait.png",
+                "/assets/maomao-profile-walk.webp": "assets/maomao-profile-walk.webp",
             }
             static = STATIC / assets[path] if path in assets else None
             if static and static.is_file():

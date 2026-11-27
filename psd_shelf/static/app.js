@@ -1,6 +1,7 @@
 "use strict";
 
 const byId = id => document.getElementById(id);
+const startup = byId("startup-screen");
 const stage = byId("stage");
 const viewerElement = byId("viewer");
 const backgrounds = byId("board-backgrounds");
@@ -74,11 +75,12 @@ function displayBytes(size) {
   return Math.max(1, Math.round(size / 1024)) + " KiB";
 }
 
-async function api(url, data) {
-  const response = await fetch(url, data === undefined ? {} : {
+async function api(url, data, signal) {
+  const response = await fetch(url, data === undefined ? { signal } : {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
+    signal,
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || "请求失败");
@@ -969,6 +971,7 @@ viewerElement.addEventListener("gesturechange", event => {
 }, { passive: false });
 
 function nativeMagnify(factor, x, y) {
+  if (startup.isConnected) return;
   const rect = viewerElement.getBoundingClientRect();
   if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
     zoomBy(factor, worldPoint(x, y), true);
@@ -982,6 +985,7 @@ function resetModifiers() {
 }
 
 document.addEventListener("keydown", event => {
+  if (startup.isConnected) return;
   option = event.altKey;
   updateCursor();
   if (picker.open || event.target.closest?.("input, textarea, [contenteditable]")) return;
@@ -1084,8 +1088,17 @@ byId("wheel-zoom").addEventListener("change", event => {
 });
 setTool("hand");
 setInterval(pollStatus, 350);
-api("/api/catalog").then(catalog => {
+const startupRequest = new AbortController();
+const startupTimeout = setTimeout(() => startupRequest.abort(), 15000);
+startup.dataset.started = "true";
+api("/api/catalog", undefined, startupRequest.signal).then(catalog => {
   byId("wheel-zoom").checked = Boolean(catalog.wheelZoom);
   setCatalog(catalog);
   if (catalog.restored && catalog.folder) scan(catalog.folder, { background: true });
-}).catch(error => notice(error.message));
+}).catch(error => notice(startupRequest.signal.aborted ? "读取素材库超时。" : error.message)).finally(() => {
+  clearTimeout(startupTimeout);
+  startup.remove();
+  document.querySelector(".toolbar").inert = false;
+  document.querySelector(".workspace").inert = false;
+  window.webkit?.messageHandlers?.shelfStartup?.postMessage("ready");
+});

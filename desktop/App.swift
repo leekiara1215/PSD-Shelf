@@ -29,8 +29,8 @@ final class CanvasWebView: WKWebView {
 final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     private var window: NSWindow!
     private var webView: WKWebView!
-    private var startup: NSTextField!
-    private var indicator: NSProgressIndicator!
+    private var startupView: WKWebView?
+    private var startupError: NSTextField!
     private var openItem: NSMenuItem!
     private var server: Process?
     private var output: Pipe?
@@ -87,40 +87,46 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.userContentController.add(self, name: "chooseFolder")
         configuration.userContentController.add(self, name: "openInPhotoshop")
+        configuration.userContentController.add(self, name: "shelfStartup")
         webView = CanvasWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
-        webView.isHidden = true
         webView.translatesAutoresizingMaskIntoConstraints = false
 
-        startup = NSTextField(wrappingLabelWithString: "正在启动 PSD Shelf…")
-        startup.alignment = .center
-        startup.textColor = NSColor(srgbRed: 0.188, green: 0.180, blue: 0.161, alpha: 1)
-        startup.font = .systemFont(ofSize: 15, weight: .medium)
-        startup.translatesAutoresizingMaskIntoConstraints = false
+        startupError = NSTextField(wrappingLabelWithString: "")
+        startupError.alignment = .center
+        startupError.textColor = NSColor(srgbRed: 0.188, green: 0.180, blue: 0.161, alpha: 1)
+        startupError.font = .systemFont(ofSize: 15, weight: .medium)
+        startupError.translatesAutoresizingMaskIntoConstraints = false
+        startupError.isHidden = true
 
-        indicator = NSProgressIndicator()
-        indicator.style = .spinning
-        indicator.controlSize = .small
-        indicator.translatesAutoresizingMaskIntoConstraints = false
-        indicator.startAnimation(nil)
-
+        let paper = NSColor(srgbRed: 248.0 / 255, green: 247.0 / 255, blue: 243.0 / 255, alpha: 1)
         let content = NSView()
         content.wantsLayer = true
-        content.layer?.backgroundColor = NSColor(srgbRed: 0.973, green: 0.969, blue: 0.953, alpha: 1).cgColor
+        content.layer?.backgroundColor = paper.cgColor
+        webView.underPageBackgroundColor = paper
         content.addSubview(webView)
-        content.addSubview(startup)
-        content.addSubview(indicator)
+        let splash = WKWebView(frame: .zero)
+        splash.underPageBackgroundColor = paper
+        splash.translatesAutoresizingMaskIntoConstraints = false
+        startupView = splash
+        content.addSubview(splash)
+        content.addSubview(startupError)
         NSLayoutConstraint.activate([
             webView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             webView.topAnchor.constraint(equalTo: content.topAnchor),
             webView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            startup.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            startup.centerYAnchor.constraint(equalTo: content.centerYAnchor),
-            startup.widthAnchor.constraint(lessThanOrEqualToConstant: 540),
-            indicator.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            indicator.bottomAnchor.constraint(equalTo: startup.topAnchor, constant: -16)
+            splash.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            splash.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            splash.topAnchor.constraint(equalTo: content.topAnchor),
+            splash.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            startupError.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            startupError.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            startupError.widthAnchor.constraint(lessThanOrEqualToConstant: 540)
         ])
+        if let page = Bundle.main.url(forResource: "startup", withExtension: "html") {
+            splash.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+        }
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1220, height: 800),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -171,7 +177,7 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
     }
 
     private func receivedStartup(_ bytes: Data) {
-        guard !bytes.isEmpty, serverURL == nil, !quitting else { return }
+        guard !bytes.isEmpty, serverURL == nil, startupError.isHidden, !quitting else { return }
         startupData.append(bytes)
         guard let newline = startupData.firstIndex(of: 10) else { return }
         let line = String(decoding: startupData[..<newline], as: UTF8.self)
@@ -183,6 +189,10 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         }
         serverURL = url
         webView.load(URLRequest(url: url))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            guard let self, !self.ready, self.startupError.isHidden, !self.quitting else { return }
+            self.showFailure("载入素材库超时。请退出并重新打开 PSD Shelf。")
+        }
     }
 
     private func backendExited(_ status: Int32) {
@@ -191,7 +201,7 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         server = nil
         if quitting {
             NSApp.reply(toApplicationShouldTerminate: true)
-        } else if startup.stringValue == "正在启动 PSD Shelf…" || ready {
+        } else if startupError.isHidden {
             showFailure("预览服务已退出（\(status)）。请退出并重新打开 PSD Shelf。")
         }
     }
@@ -200,24 +210,22 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         ready = false
         openItem.isEnabled = false
         webView.isHidden = true
-        startup.stringValue = message
-        startup.isHidden = false
-        indicator.stopAnimation(nil)
-        indicator.isHidden = true
+        startupView?.removeFromSuperview()
+        startupView = nil
+        startupError.stringValue = message
+        startupError.isHidden = false
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard !quitting else { return }
-        ready = true
-        openItem.isEnabled = true
-        startup.isHidden = true
-        indicator.stopAnimation(nil)
-        indicator.isHidden = true
-        webView.isHidden = false
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        showNavigationFailure(error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        guard !quitting else { return }
+        showNavigationFailure(error)
+    }
+
+    private func showNavigationFailure(_ error: Error) {
+        guard !quitting, startupError.isHidden else { return }
         showFailure("无法打开本地预览。\n\(error.localizedDescription)")
     }
 
@@ -232,8 +240,18 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame else { return }
-        if message.name == "chooseFolder" {
+        guard message.frameInfo.isMainFrame, !quitting else { return }
+        if message.name == "shelfStartup", startupError.isHidden {
+            if message.body as? String == "ready" {
+                ready = true
+                openItem.isEnabled = true
+                startupView?.removeFromSuperview()
+                startupView = nil
+                window.makeFirstResponder(webView)
+            } else if message.body as? String == "failed" {
+                showFailure("无法载入 PSD Shelf。请退出并重新打开应用。")
+            }
+        } else if message.name == "chooseFolder" {
             chooseFolder()
         } else if message.name == "openInPhotoshop", let path = message.body as? String {
             openInPhotoshop(path)
@@ -303,6 +321,7 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "chooseFolder")
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "openInPhotoshop")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "shelfStartup")
         guard let server, server.isRunning else { return .terminateNow }
         quitting = true
         server.terminate()
