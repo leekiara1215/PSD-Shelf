@@ -43,6 +43,8 @@ class Entry:
     phase: str = "ready"
     cache_root: Path = None
     result: dict = None
+    mtime_ns: int = None
+    source_unverified: bool = False
 
     @property
     def spool_bytes(self):
@@ -71,13 +73,15 @@ class Entry:
         result = {
             "id": self.identifier, "name": self.name, "status": self.status(),
             "boards": [],
+            "modifiedAt": self.mtime_ns // 1_000_000 if self.mtime_ns is not None else None,
+            "sourceUnverified": self.source_unverified,
         }
         if not doc:
             return result
         result.update(
             width=doc.width, height=doc.height, size=doc.size, depth=doc.depth,
             compression=doc.compression, version=doc.version, warning=doc.warning,
-            thumbnail=bool(doc.thumbnail),
+            thumbnail=bool(doc.thumbnail) and not self.source_unverified,
             boards=[{
                 "name": board.name, "x": board.left, "y": board.top,
                 "width": board.width, "height": board.height,
@@ -96,6 +100,7 @@ class Catalog:
     scan_seconds: float = 0
     restored: bool = False
     changes: dict = field(default_factory=dict)
+    change_files: dict = field(default_factory=dict)
 
 
 def source_revision(source, info):
@@ -130,6 +135,8 @@ class Shelf:
         revision, payload, error = record
         entry = Entry(revision, name, decode_document(source, payload), error, cache_root=self.store.composites)
         doc = entry.doc
+        if doc:
+            entry.mtime_ns = doc.mtime_ns
         if not doc:
             entry.phase = "error"
         elif doc.problem:
@@ -220,6 +227,32 @@ class Shelf:
                         report("discovering", len(sources), 0)
         return sources
 
+    def unread_entry(self, source, name, revision, saved, error, phase, mtime_ns=None):
+        doc = decode_document(source, saved[1]) if saved else None
+        return Entry(revision, name, doc, error, phase, cache_root=self.store.composites,
+                     mtime_ns=mtime_ns, source_unverified=True)
+
+    def index_source(self, source, name, revision, saved, mtime_ns):
+        error = ""
+        try:
+            doc = parse_document(source)
+        except (OSError, FormatError) as exc:
+            error = str(exc)
+        try:
+            writing = revision != source_revision(source, source.lstat())
+        except FileNotFoundError:
+            writing = True
+        except OSError as exc:
+            writing, error = False, str(exc)
+        if writing:
+            entry = self.unread_entry(source, name, revision, saved, "源文件正在保存，等待重新检查", "writing", mtime_ns)
+            return entry, None
+        if error:
+            entry = self.unread_entry(source, name, revision, saved, error, "error", mtime_ns)
+            return entry, None
+        record = (revision, encode_document(doc), "")
+        return self.entry_from_record(source, name, record), record
+
     def select(self, folder, report=None):
         path = Path(folder).expanduser().resolve(strict=True)
         if not path.is_dir():
@@ -231,7 +264,7 @@ class Shelf:
             with self.lock:
                 active = self.catalog.entries if self.catalog.folder == folder else {}
             entries, changed, seen, scan_errors = {}, {}, set(), []
-            added = modified = 0
+            change_files = {"added": [], "modified": [], "removed": [], "failed": []}
             sources = self.find_sources(path, scan_errors, report)
             total = len(sources)
             if report:
@@ -245,34 +278,39 @@ class Shelf:
                 revision = source_revision(source, info)
                 saved = previous.get(name)
                 if saved and saved[0] == revision:
-                    entry = active.get(revision) or self.entry_from_record(source, name, saved)
+                    entry = active.get(revision)
+                    if entry is None or entry.source_unverified:
+                        entry = self.entry_from_record(source, name, saved)
                 else:
-                    try:
-                        doc = parse_document(source)
-                        if revision != source_revision(source, source.lstat()):
-                            raise FormatError("源文件正在写入，请稍后刷新")
-                        record = (revision, encode_document(doc), "")
+                    entry, record = self.index_source(source, name, revision, saved, info.st_mtime_ns)
+                    if record:
                         changed[name] = record
-                    except (OSError, FormatError) as exc:
-                        # An incomplete save should be retried on the next refresh.
-                        record = (revision, None, str(exc))
-                    entry = self.entry_from_record(source, name, record)
-                    if saved:
-                        modified += 1
-                    else:
-                        added += 1
+                        change_files["modified" if saved else "added"].append(name)
+                if entry.source_unverified:
+                    change_files["failed"].append({"name": name, "message": entry.error, "phase": entry.phase})
                 entries[entry.identifier] = entry
                 now = time.monotonic()
                 if report and now >= next_report:
                     report("indexing", total, done)
                     next_report = now + 0.15
-            if not entries and scan_errors:
+            if not entries and scan_errors and not previous:
                 raise OSError(str(scan_errors[0]))
             if self.closing.is_set():
                 raise OSError("索引已停止")
             if report:
                 report("saving", total, total)
-            removed = previous.keys() - seen if not scan_errors else set()
+            indexed_names = previous.keys() | {entry.name for entry in active.values()}
+            removed = indexed_names - seen if not scan_errors else set()
+            if scan_errors:
+                for name in sorted(previous.keys() - seen):
+                    saved = previous[name]
+                    old = active.get(saved[0])
+                    message = "扫描未能确认源文件，等待重新检查"
+                    entry = self.unread_entry(path / name, name, saved[0], saved, message, "error",
+                                              old.mtime_ns if old else None)
+                    entries[entry.identifier] = entry
+                    change_files["failed"].append({"name": name, "message": message, "phase": "error"})
+            change_files["removed"] = sorted(removed, key=str.casefold)
             self.store.save_scan(folder, changed, removed)
             with self.lock:
                 for entry in entries.values():
@@ -280,9 +318,8 @@ class Shelf:
                             and entry.spool_bytes <= self.max_disk):
                         entry.phase, entry.error = "waiting", ""
                 self.catalog = Catalog(folder, entries, time.monotonic() - started, changes={
-                    "added": added, "modified": modified, "removed": len(removed),
-                    "warnings": len(scan_errors),
-                })
+                    **{kind: len(files) for kind, files in change_files.items()}, "warnings": len(scan_errors),
+                }, change_files=change_files)
                 if self.worker_entry and entries.get(self.worker_entry.identifier) is not self.worker_entry:
                     self.worker.terminate()
                 self.wanted &= entries.keys()
@@ -296,6 +333,7 @@ class Shelf:
             return {
                 "folder": catalog.folder, "scanSeconds": catalog.scan_seconds,
                 "restored": catalog.restored, "changes": catalog.changes, "wheelZoom": self.wheel_zoom,
+                "changeFiles": catalog.change_files,
                 "documents": [entry.public() for entry in catalog.entries.values()],
             }
 
@@ -305,6 +343,13 @@ class Shelf:
 
     def folder_history(self):
         return [folder for folder in self.store.folder_history() if os.path.isdir(folder)]
+
+    def set_folder_pin(self, folder, pinned):
+        if pinned:
+            folder = str(Path(folder).resolve(strict=True))
+            if not os.path.isdir(folder):
+                raise FormatError("请选择文件夹")
+        return self.store.set_folder_pin(folder, pinned)
 
     def statuses(self, wanted=None):
         with self.lock:
@@ -325,10 +370,10 @@ class Shelf:
                 return entry.status()
         return None
 
-    def interest(self, identifiers, target):
+    def interest(self, identifiers, target, keep=()):
         with self.lock:
             previous = self.wanted
-            self.wanted = frozenset([target]) if target else frozenset()
+            self.wanted = frozenset(keep) | ({target} if target else set())
             for key in previous - self.wanted:
                 entry = self.catalog.entries.get(key)
                 if entry and entry.phase == "queued":
@@ -573,6 +618,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json(self.server.shelf.snapshot())
         elif path == "/api/folder-history":
             self.json(self.server.shelf.folder_history())
+        elif path == "/api/projects":
+            shelf = self.server.shelf
+            self.json({"pinned": shelf.store.pinned_folders(), "recent": shelf.folder_history()})
         elif path == "/api/scan":
             key = parse_qs(target.query).get("id", [""])[0]
             job = self.server.shelf.scan_progress(key)
@@ -589,6 +637,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             assets = {
                 "/": "index.html", "/app.js": "app.js", "/style.css": "style.css",
+                "/compare.js": "compare.js",
                 "/startup.html": "startup.html",
                 "/vendor/openseadragon.min.js": "vendor/openseadragon.min.js",
                 "/assets/maomao-wait.png": "assets/maomao-wait.png",
@@ -639,7 +688,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             kind, identifier, *coordinates = parts
             entry = shelf.entry(identifier)
-            if not entry or not entry.doc:
+            if not entry or not entry.doc or entry.source_unverified:
                 self.json({"error": "文件不存在"}, 404)
                 return
             doc = entry.doc
@@ -734,13 +783,21 @@ class Handler(BaseHTTPRequestHandler):
                 target = data.get("target")
                 if target is not None and (not isinstance(target, str) or target not in ids):
                     raise FormatError("预览目标无效")
-                self.json(shelf.interest(ids, target))
+                keep = data.get("keep", [])
+                if not isinstance(keep, list) or len(keep) > 2 or any(key not in ids for key in keep):
+                    raise FormatError("对比预览范围无效")
+                self.json(shelf.interest(ids, target, keep))
             elif self.path == "/api/preferences":
                 wheel_zoom = data.get("wheelZoom")
                 if not isinstance(wheel_zoom, bool):
                     raise FormatError("滚轮偏好无效")
                 shelf.save_wheel_zoom(wheel_zoom)
                 self.json({"wheelZoom": wheel_zoom})
+            elif self.path == "/api/folder-pin":
+                folder, pinned = data.get("folder"), data.get("pinned")
+                if not isinstance(folder, str) or not Path(folder).is_absolute() or not isinstance(pinned, bool):
+                    raise FormatError("无效的项目置顶请求")
+                self.json({"pinned": shelf.set_folder_pin(folder, pinned)})
             elif self.path == "/api/source":
                 key = data.get("id")
                 entry = shelf.entry(key) if isinstance(key, str) else None

@@ -13,6 +13,9 @@ const openFolderButton = byId("open-folder");
 const historyToggle = byId("folder-history-toggle");
 const historyList = byId("folder-history");
 const picker = byId("folder-picker");
+const scopeForm = byId("scope-form");
+const scopeFolder = byId("scope-folder");
+const searchInput = byId("board-search");
 const scanCat = byId("scan-cat");
 const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 let showScanCat = false;
@@ -39,6 +42,9 @@ check.fillStyle = "#e5e1d4";
 check.fillRect(0, 0, 8, 8);
 check.fillRect(8, 8, 8, 8);
 const checkerPattern = context.createPattern(checker, "repeat");
+const comparison = new BoardComparison(byId("comparison"), {
+  unit: UNIT, checker, tileSource: tileSourceFor, wheelZoom: () => byId("wheel-zoom").checked,
+});
 
 let documents = [];
 let docsById = new Map();
@@ -46,9 +52,12 @@ const boardPreviews = new Map();
 const attemptedZip = new Set();
 let previewRequests = 0;
 let boards = [];
+let scopedBoards = [];
+let scopedDocuments = new Map();
 let rows = [];
 let selection = null;
 let selectedBoard = null;
+let compareBoards = [null, null];
 let totalBounds = null;
 let spatial = null;
 let overview = null;
@@ -59,6 +68,12 @@ let listFrame = 0;
 let requestTimer;
 let noticeTimer;
 let scanning = false;
+let pendingScanPath;
+let focusScanTimer;
+let retryScanTimer;
+const changeEntries = new Map();
+let changeWarnings = 0;
+let changeLimit = 100;
 let historyRequest;
 let pollBusy = false;
 let pickerDirectory = null;
@@ -184,13 +199,14 @@ function unmount(board) {
   mounted.delete(board);
 }
 
-function setCatalog(catalog) {
+function setCatalog(catalog, { background = false, trackChanges = false, retry = 0 } = {}) {
   const sameFolder = folder && folder === catalog.folder;
   const hadScene = Boolean(totalBounds);
   const previous = new Map(sameFolder ? documents.map(doc => [doc.name, doc]) : []);
   const previousSelection = sameFolder ? selection : null;
   const previousBoard = sameFolder ? selectedBoard : null;
-  const known = new Set(catalog.documents.map(doc => doc.id));
+  let previewCategoryChanged = false;
+  const known = new Set(catalog.documents.filter(doc => !doc.sourceUnverified).map(doc => doc.id));
   if (!sameFolder) {
     generation += 1;
     viewer.close();
@@ -200,6 +216,14 @@ function setCatalog(catalog) {
     attemptedZip.clear();
     interested = [];
     interestKey = "";
+    scopeForm.reset();
+    searchInput.value = "";
+    compareBoards = [null, null];
+    closeComparison(false);
+    changeEntries.clear();
+    changeWarnings = 0;
+    byId("project-changes").hidden = true;
+    byId("project-changes").open = false;
     documentList.scrollTop = 0;
   } else {
     for (const board of mounted) if (!known.has(board.doc.id) || board.failed) unmount(board);
@@ -208,52 +232,216 @@ function setCatalog(catalog) {
   }
   documents = catalog.documents.map(doc => {
     const old = previous.get(doc.name);
-    if (old?.id !== doc.id) return doc;
+    if (old?.id !== doc.id || old.sourceUnverified !== doc.sourceUnverified) return doc;
+    previewCategoryChanged ||= previewCategory(old.status.phase) !== previewCategory(doc.status.phase);
     old.status = doc.status;
     return old;
   });
   docsById = new Map(documents.map(doc => [doc.id, doc]));
+  if (!background || !sameFolder || folderInput.value === folder) folderInput.value = catalog.folder;
   folder = catalog.folder;
-  folderInput.value = folder;
-  openFolderButton.disabled = !folder;
+  openFolderButton.disabled = !folderInput.value.trim();
   byId("refresh").disabled = !folder;
   const sceneChanged = !sameFolder || previous.size !== documents.length ||
     documents.some(doc => previous.get(doc.name) !== doc);
   if (sceneChanged) {
     arrange(previous);
-    spatial = buildSpatial(boards);
-    totalBounds = spatial?.bounds || null;
-    overview = makeOverview(totalBounds);
+    updateScopeFolders();
   }
   selection = documents.find(doc => doc.name === previousSelection?.name)
     || documents.find(doc => doc.boards.length) || documents[0] || null;
-  selectedBoard = previousBoard && selection?.items?.find(
-    item => item.index === previousBoard.index && item.name === previousBoard.name,
-  ) || null;
-  byId("empty").hidden = boards.length !== 0;
-  byId("empty").querySelector("h2").textContent = folder ? "这个文件夹没有可排列的画板" : "打开设计文件夹";
-  byId("empty").querySelector("p").textContent = folder
-    ? "可以查看左侧文件状态，或选取另一个文件夹。" : "把 PSD 和 PSB 的画板放在一张画布上浏览。";
-  byId("counts").textContent = folder ? `${documents.length} 个文件 · ${boards.length} 个画板` : "";
-  if (sceneChanged) rebuildRows();
-  updateSelection();
-  if (totalBounds && (!sameFolder || !hadScene)) showBounds(totalBounds, true);
-  scheduleFrame();
-  syncVisible();
+  selectedBoard = matchBoard(selection, previousBoard);
+  const docsByName = new Map(documents.map(doc => [doc.name, doc]));
+  compareBoards = compareBoards.map(board => board ? matchBoard(docsByName.get(board.doc.name), board) : null);
+  if (compareBoards[0] === compareBoards[1]) compareBoards[1] = null;
+  comparison.update(compareBoards, trackChanges);
+  const changesRecorded = trackChanges && recordChanges(catalog, Boolean(retry));
+  if (sceneChanged || changesRecorded || (previewCategoryChanged && byId("scope-status").value)) {
+    rebuildScope({ focus: !sameFolder || !hadScene });
+  } else {
+    updateSelection();
+    scheduleVisible();
+  }
 }
 
-function rebuildRows() {
-  const query = byId("board-search").value.trim().toLocaleLowerCase();
-  rows = [];
+function matchBoard(doc, previous) {
+  if (!previous || doc?.name !== previous.doc.name) return null;
+  const names = doc.items?.filter(item => item.name === previous.name) || [];
+  if (names.length === 1) return names[0];
+  const { x, y, width, height } = previous.record;
+  const position = names.filter(({ record }) =>
+    record.x === x && record.y === y && record.width === width && record.height === height);
+  return position.length === 1 ? position[0] : position.find(item => item.index === previous.index) || null;
+}
+
+const changeLabels = { added: "新增", modified: "更新", removed: "移除", failed: "读取失败", writing: "正在保存" };
+
+function recordChanges(catalog, accumulate) {
+  const counts = catalog.changes;
+  if (!Object.values(counts).some(Boolean)) return false;
+  if (!accumulate) {
+    changeEntries.clear();
+    changeLimit = 100;
+  }
+  const files = catalog.changeFiles;
+  for (const kind of ["added", "modified", "removed"]) {
+    for (const name of files[kind]) changeEntries.set(name, { kind });
+  }
+  for (const { name, message, phase } of files.failed) {
+    changeEntries.set(name, { kind: phase === "writing" ? "writing" : "failed", message });
+  }
+
+  changeWarnings = counts.warnings;
+  byId("change-summary").textContent = `项目变更 · ${changeEntries.size + changeWarnings}`;
+  const panel = byId("project-changes");
+  panel.hidden = false;
+  if (panel.open) renderChangeList();
+  return true;
+}
+
+function renderChangeList() {
+  const list = document.createDocumentFragment();
+  const totals = {};
+  for (const { kind } of changeEntries.values()) totals[kind] = (totals[kind] || 0) + 1;
+  const overview = document.createElement("p");
+  overview.className = "change-totals";
+  const parts = Object.keys(changeLabels).filter(kind => totals[kind])
+    .map(kind => `${changeLabels[kind]} ${totals[kind]}`);
+  if (changeWarnings) parts.push(`${changeWarnings} 处目录或文件未能检查`);
+  overview.textContent = parts.join(" · ");
+  list.append(overview);
+  let shown = 0;
+  for (const [name, { kind, message }] of changeEntries) {
+    if (shown++ >= changeLimit) break;
+    const row = document.createElement(kind === "removed" ? "div" : "button");
+    row.className = "change-row";
+    if (kind !== "removed") {
+      row.type = "button";
+      row.addEventListener("click", () => {
+        const doc = documents.find(item => item.name === name);
+        if (!doc) return;
+        if (!scopedDocuments.has(doc)) clearScope();
+        selectDocument(doc);
+        byId("project-changes").open = false;
+        byId("change-summary").focus();
+      });
+    }
+    const label = document.createElement("strong");
+    label.className = "change-label";
+    label.dataset.kind = kind;
+    label.textContent = changeLabels[kind];
+    const path = document.createElement("span");
+    path.textContent = name;
+    row.append(label, path);
+    if (message) {
+      const description = document.createElement("small");
+      description.textContent = message;
+      row.append(description);
+    }
+    list.append(row);
+  }
+  if (changeEntries.size > changeLimit) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "subtle change-more";
+    more.textContent = "显示更多变更";
+    more.addEventListener("click", () => {
+      const container = byId("change-list");
+      const offset = container.scrollTop;
+      changeLimit += 100;
+      renderChangeList();
+      container.scrollTop = offset;
+      (container.querySelector(".change-more") || byId("change-summary")).focus({ preventScroll: true });
+    });
+    list.append(more);
+  }
+  byId("change-list").replaceChildren(list);
+}
+
+function updateScopeFolders() {
+  const current = scopeFolder.value;
+  const directories = new Set(current ? [current] : []);
   for (const doc of documents) {
+    for (let end = doc.name.indexOf("/"); end >= 0; end = doc.name.indexOf("/", end + 1)) {
+      directories.add(doc.name.slice(0, end));
+    }
+  }
+  scopeFolder.replaceChildren(new Option("全部目录", ""), ...[...directories]
+    .sort((a, b) => a.localeCompare(b, "zh-CN")).map(path => new Option(path, path)));
+  scopeFolder.value = current;
+}
+
+function previewCategory(phase) {
+  if (["waiting", "queued", "preparing"].includes(phase)) return "waiting";
+  return phase === "ready" ? "ready" : "unavailable";
+}
+
+function rebuildScope({ focus = false } = {}) {
+  const query = searchInput.value.trim().toLocaleLowerCase();
+  const directory = scopeFolder.value;
+  const width = byId("scope-width").valueAsNumber;
+  const height = byId("scope-height").valueAsNumber;
+  const format = byId("scope-format").value;
+  const status = byId("scope-status").value;
+  const date = byId("scope-date").value;
+  const since = date ? new Date(date + "T00:00:00").getTime() : null;
+  const sort = byId("scope-sort").value;
+  const sized = Number.isFinite(width) || Number.isFinite(height);
+  const narrowed = Boolean(query || directory || sized || format || status || date);
+  const ordered = sort === "modified" ? [...documents].sort((a, b) =>
+    (b.modifiedAt ?? -Infinity) - (a.modifiedAt ?? -Infinity)) : documents;
+  scopedDocuments = new Map();
+  rows = [];
+  for (const doc of ordered) {
+    if (directory && !doc.name.startsWith(directory + "/")) continue;
+    if (format && !doc.name.toLowerCase().endsWith("." + format)) continue;
+    if (status && status !== previewCategory(doc.status.phase)) continue;
+    if (since !== null && (doc.modifiedAt === null || doc.modifiedAt < since)) continue;
     const matched = !query || doc.name.toLocaleLowerCase().includes(query);
-    const items = matched ? doc.items || [] : (doc.items || []).filter(item => item.name.toLocaleLowerCase().includes(query));
-    if (!matched && !items.length) continue;
+    const items = (doc.items || []).filter(item =>
+      (matched || item.name.toLocaleLowerCase().includes(query)) &&
+      (!Number.isFinite(width) || item.record.width === width) &&
+      (!Number.isFinite(height) || item.record.height === height));
+    if (!items.length && (sized || !matched)) continue;
+    scopedDocuments.set(doc, items);
     rows.push({ doc, item: null });
     for (const item of items) rows.push({ doc, item });
   }
+  const visible = documents.flatMap(doc => scopedDocuments.get(doc) || []);
+  const layoutChanged = scopedBoards.length !== visible.length || scopedBoards.some((board, i) => board !== visible[i]);
+  if (layoutChanged) {
+    scopedBoards = visible;
+    spatial = buildSpatial(scopedBoards);
+    totalBounds = spatial?.bounds || null;
+    overview = makeOverview(totalBounds);
+  }
+  if (!scopedDocuments.has(selection)) selection = scopedDocuments.keys().next().value || null;
+  if (!scopedDocuments.get(selection)?.includes(selectedBoard)) selectedBoard = null;
+
+  const empty = byId("empty");
+  empty.hidden = visible.length !== 0;
+  empty.querySelector("h2").textContent = narrowed ? "没有匹配的画板" :
+    folder ? "这个文件夹没有可排列的画板" : "打开设计文件夹";
+  empty.querySelector("p").textContent = narrowed ? "可以调整筛选或回到项目总览。" :
+    folder ? "可以查看左侧文件状态，或选取另一个文件夹。" : "把 PSD 和 PSB 的画板放在一张画布上浏览。";
+  byId("choose-empty").hidden = narrowed;
+  byId("scope-clear-empty").hidden = !narrowed;
+  byId("scope-toggle").classList.toggle("is-active", narrowed || Boolean(sort));
+  byId("counts").textContent = folder ? `${scopedDocuments.size} 个文件 · ${visible.length} 个画板` : "";
   listSpacer.style.height = `${Math.max(ROW_HEIGHT, ROW_HEIGHT * rows.length)}px`;
   renderList();
+  updateSelection();
+  if (totalBounds && focus) showBounds(totalBounds, true);
+  scheduleFrame();
+  scheduleVisible();
+}
+
+function clearScope() {
+  scopeForm.reset();
+  searchInput.value = "";
+  byId("scope").open = false;
+  documentList.scrollTop = 0;
+  rebuildScope({ focus: true });
 }
 
 function renderList() {
@@ -277,10 +465,21 @@ function renderList() {
     button.title = item ? `${item.name} · ${doc.name}` : doc.name;
     button.setAttribute("aria-pressed", String(item ? selectedBoard === item : doc === selection && !selectedBoard));
     const title = document.createElement("span");
-    title.textContent = item?.name || doc.name;
+    title.className = "row-title";
+    const name = document.createElement("span");
+    name.textContent = item?.name || doc.name;
+    title.append(name);
+    const change = item ? null : changeEntries.get(doc.name);
+    if (change) {
+      const mark = document.createElement("strong");
+      mark.className = "change-label";
+      mark.dataset.kind = change.kind;
+      mark.textContent = changeLabels[change.kind];
+      title.append(mark);
+    }
     const note = document.createElement("small");
     note.textContent = item ? `${item.record.width} × ${item.record.height}`
-      : `${doc.boards.length} 个画板${doc.size ? " · " + displayBytes(doc.size) : ""}`;
+      : `${scopedDocuments.get(doc).length} 个画板${doc.size ? " · " + displayBytes(doc.size) : ""}`;
     button.append(title, note);
     content.append(button);
   }
@@ -289,10 +488,61 @@ function renderList() {
 
 function updateSelection() {
   renderDetails();
-  byId("open-photoshop").hidden = !selectedBoard || !window.webkit?.messageHandlers?.openInPhotoshop;
+  renderCompareControls();
+  byId("open-photoshop").hidden = !selectedBoard || selection.sourceUnverified ||
+    !window.webkit?.messageHandlers?.openInPhotoshop;
   for (const button of listWindow.querySelectorAll("[data-row]")) {
     const { doc, item } = rows[Number(button.dataset.row)];
     button.setAttribute("aria-pressed", String(item ? selectedBoard === item : doc === selection && !selectedBoard));
+  }
+}
+
+function renderCompareControls() {
+  for (const [index, label] of ["a", "b"].entries()) {
+    const button = byId("assign-" + label);
+    button.disabled = !selectedBoard || selectedBoard.doc.sourceUnverified;
+    button.setAttribute("aria-pressed", String(Boolean(selectedBoard && selectedBoard === compareBoards[index])));
+  }
+  byId("open-compare").disabled = !compareBoards.every(Boolean) || comparison.open;
+  const status = byId("compare-selection");
+  status.hidden = !compareBoards.some(Boolean);
+  status.textContent = compareBoards.map((board, i) =>
+    `${i === 0 ? "A" : "B"} · ${board?.name || "未选择"}`).join(" / ");
+  status.title = compareBoards.map((board, i) => board
+    ? `${i === 0 ? "A" : "B"} · ${board.name} · ${board.doc.name}` : "").filter(Boolean).join("\n");
+}
+
+function assignCompareBoard(index) {
+  if (!selectedBoard || selectedBoard.doc.sourceUnverified) return;
+  if (selectedBoard === compareBoards[1 - index]) {
+    notice("请选择另一张画板");
+    return;
+  }
+  compareBoards[index] = selectedBoard;
+  notice("");
+  comparison.update(compareBoards);
+  renderCompareControls();
+  scheduleVisible();
+}
+
+function openComparison() {
+  if (comparison.open || !compareBoards.every(Boolean)) return;
+  stage.classList.add("is-comparing");
+  comparison.show(compareBoards);
+  renderCompareControls();
+  scheduleVisible();
+  byId("close-compare").focus();
+}
+
+function closeComparison(restoreFocus = true) {
+  if (!comparison.open) return;
+  comparison.hide();
+  stage.classList.remove("is-comparing");
+  renderCompareControls();
+  scheduleVisible();
+  if (restoreFocus) {
+    const button = byId("open-compare");
+    (button.disabled ? searchInput : button).focus();
   }
 }
 
@@ -301,7 +551,7 @@ function selectDocument(doc, board = null, navigate = true) {
   selectedBoard = board;
   attemptedZip.delete(doc.id);
   updateSelection();
-  if (navigate) showBounds(board?.bounds || boundsFor(doc.items || []));
+  if (navigate) showBounds(board?.bounds || boundsFor(scopedDocuments.get(doc) || []));
   scheduleFrame();
   scheduleVisible();
 }
@@ -311,6 +561,7 @@ function phaseLabel(status) {
   if (status.phase === "queued") return "等待后台解码";
   if (status.phase === "waiting") return "进入视口后准备预览";
   if (status.phase === "ready") return "预览可用";
+  if (status.phase === "writing") return "源文件正在保存，等待重新检查";
   return status.message || "预览不可用";
 }
 
@@ -351,6 +602,11 @@ function renderDetails() {
     const clipped = document.createElement("div");
     clipped.textContent = "画板超出合成图的区域以透明显示";
     details.append(clipped);
+  }
+  if (doc.sourceUnverified && doc.width) {
+    const stale = document.createElement("div");
+    stale.textContent = "尺寸来自上次成功读取，预览暂不可用";
+    details.append(stale);
   }
 }
 
@@ -396,7 +652,7 @@ function makeOverview(bounds) {
   image.height = Math.max(1, Math.ceil(bounds.height * scale));
   const ctx = image.getContext("2d");
   ctx.fillStyle = "#c6c9b8";
-  for (const { bounds: b } of boards) {
+  for (const { bounds: b } of scopedBoards) {
     ctx.fillRect((b.x - bounds.x) * scale, (b.y - bounds.y) * scale,
       Math.max(1, b.width * scale), Math.max(1, b.height * scale));
   }
@@ -435,7 +691,7 @@ function previewKey(board) {
 }
 
 function loadBoardPreview(board) {
-  if (previewRequests >= 4 || board.firstTileAt !== null) return;
+  if (previewRequests >= 4 || board.firstTileAt !== null || board.doc.sourceUnverified) return;
   const key = previewKey(board);
   const cached = boardPreviews.get(key);
   if (cached && (cached.image || cached.pending || cached.phase === board.doc.status.phase)) return;
@@ -472,7 +728,7 @@ function drawBoard(board, extent, scale, width, height) {
   const right = Math.min(width, x + w), bottom = Math.min(height, y + h);
   context.fillStyle = w > 18 && h > 18 ? checkerPattern : "#c6c9b8";
   context.fillRect(left, top, right - left, bottom - top);
-  const cached = boardPreviews.get(previewKey(board))?.image;
+  const cached = !doc.sourceUnverified && boardPreviews.get(previewKey(board))?.image;
   if (cached && board.firstTileAt === null) {
     context.drawImage(cached, x, y, w, h);
   } else if (doc.status.phase === "limited" && w > 45 && h > 45) {
@@ -549,18 +805,23 @@ function scheduleVisible() {
   }, 85);
 }
 
+function tileSourceFor(board) {
+  const { doc, record } = board;
+  const source = new OpenSeadragon.TileSource({
+    width: record.width, height: record.height, tileSize: 256, tileOverlap: 0,
+  });
+  source.getTileUrl = (level, x, y) => `/tile/${doc.id}/${board.index}/${level}/${x}/${y}`;
+  return source;
+}
+
 function mount(board) {
-  const { doc, record, bounds } = board;
+  const { bounds } = board;
   if (board.item || board.pending || board.failed) return;
   board.pending = true;
   mounted.add(board);
   const current = generation;
-  const tileSource = new OpenSeadragon.TileSource({
-    width: record.width, height: record.height, tileSize: 256, tileOverlap: 0,
-  });
-  tileSource.getTileUrl = (level, x, y) => `/tile/${doc.id}/${board.index}/${level}/${x}/${y}`;
   viewer.addTiledImage({
-    tileSource, x: bounds.x, y: bounds.y, width: bounds.width, preload: false,
+    tileSource: tileSourceFor(board), x: bounds.x, y: bounds.y, width: bounds.width, preload: false,
     success: event => {
       board.pending = false;
       if (current !== generation || !mounted.has(board)) {
@@ -593,6 +854,17 @@ function finishNavigationWithoutTiles() {
 }
 
 function syncVisible() {
+  if (comparison.open) {
+    for (const board of mounted) unmount(board);
+    const targets = [...new Set(compareBoards
+      .filter(board => board && !board.doc.sourceUnverified && board.doc.compression >= 2).map(board => board.doc))];
+    const active = targets.find(doc => ["queued", "preparing"].includes(doc.status.phase)) ||
+      targets.find(doc => doc.status.phase === "waiting");
+    const ids = targets.map(doc => doc.id);
+    const target = active?.id || null;
+    if (interestSignature(ids, target, ids) !== interestKey) sendInterest(ids, target, ids);
+    return;
+  }
   finishNavigationWithoutTiles();
   const extent = viewer.viewport.getBounds(true);
   const scale = stage.clientWidth / extent.width;
@@ -643,11 +915,13 @@ function applyStatuses(updates) {
   let changed = false;
   let redraw = false;
   let selected = false;
+  let scopeChanged = false;
   for (const [id, status] of Object.entries(updates)) {
     const doc = docsById.get(id);
     if (!doc) continue;
     if (doc.status.phase !== status.phase) {
       changed = true;
+      scopeChanged ||= previewCategory(doc.status.phase) !== previewCategory(status.phase);
       if (status.phase === "ready") {
         attemptedZip.add(id);
         for (const board of doc.items || []) board.failed = false;
@@ -660,20 +934,24 @@ function applyStatuses(updates) {
     doc.status = status;
   }
   if (changed) scheduleVisible();
-  if (selected) renderDetails();
-  if (redraw) scheduleFrame();
+  if (scopeChanged && byId("scope-status").value) rebuildScope({ focus: !totalBounds });
+  else if (selected) renderDetails();
+  if (redraw) {
+    comparison.update(compareBoards);
+    scheduleFrame();
+  }
 }
 
-function interestSignature(ids, target) {
-  return ids.join(",") + "|" + (target || "");
+function interestSignature(ids, target, keep = []) {
+  return ids.join(",") + "|" + (target || "") + "|" + keep.join(",");
 }
 
-async function sendInterest(ids, target) {
-  interestKey = interestSignature(ids, target);
+async function sendInterest(ids, target, keep = []) {
+  interestKey = interestSignature(ids, target, keep);
   interested = ids;
   const sequence = ++interestRequest;
   try {
-    const statuses = await api("/api/interest", { ids, target });
+    const statuses = await api("/api/interest", { ids, target, keep });
     if (sequence !== interestRequest) return;
     applyStatuses(statuses);
   } catch (error) {
@@ -741,34 +1019,66 @@ function renderScan(job) {
   }
 }
 
-async function scan(path, { background = false } = {}) {
-  if (scanning || !path) return;
+function scheduleFocusScan() {
+  clearTimeout(focusScanTimer);
+  if (!folder || startup.isConnected || document.hidden) return;
+  const project = folder;
+  focusScanTimer = setTimeout(() => {
+    if (project === folder && !document.hidden && !picker.open) scan(project, { background: true });
+  }, 650);
+}
+
+async function scan(path, { background = false, retry = 0 } = {}) {
+  if (!path) return;
+  if (scanning) {
+    if (!background) pendingScanPath = path;
+    return;
+  }
   scanning = true;
-  closeFolderHistory();
+  clearTimeout(focusScanTimer);
+  clearTimeout(retryScanTimer);
   const controls = [historyToggle, byId("choose"), byId("choose-empty"), byId("refresh")];
-  for (const control of controls) control.disabled = true;
-  renderScan({ phase: "discovering", total: 0 });
+  if (!background) {
+    closeFolderHistory();
+    for (const control of controls) control.disabled = true;
+    renderScan({ phase: "discovering", total: 0 });
+  }
+  byId("refresh").setAttribute("aria-busy", "true");
   try {
     let job = await api("/api/scan", { folder: path });
     while (job.phase !== "done" && job.phase !== "error") {
-      renderScan(job);
+      if (!background) renderScan(job);
       await new Promise(resolve => setTimeout(resolve, 300));
       job = await api("/api/scan?id=" + encodeURIComponent(job.id));
     }
     if (job.phase === "error") throw new Error(job.message);
     const catalog = await api("/api/catalog");
-    setCatalog(catalog);
-    if (!background) {
-      const { added, modified, removed, warnings } = catalog.changes;
-      notice(`新增 ${added} · 更新 ${modified} · 移除 ${removed}${warnings ? ` · ${warnings} 处未能读取` : ""}`);
+    setCatalog(catalog, { background, trackChanges: true, retry });
+    const { added, modified, removed, failed, warnings } = catalog.changes;
+    if (!background || (!retry && (added || modified || removed || failed || warnings))) {
+      notice(`新增 ${added} · 更新 ${modified} · 移除 ${removed}${failed ? ` · ${failed} 个文件待确认` : ""}${warnings ? ` · ${warnings} 处未能检查` : ""}`);
+    }
+    if (failed && retry < 2) {
+      const project = catalog.folder;
+      retryScanTimer = setTimeout(() => {
+        if (project === folder && !document.hidden) scan(project, { background: true, retry: retry + 1 });
+      }, 1200 * (retry + 1));
     }
   } catch (error) {
     notice(error.message);
   } finally {
     scanning = false;
-    renderScan(null);
-    for (const control of controls) control.disabled = false;
+    if (!background) {
+      renderScan(null);
+      for (const control of controls) control.disabled = false;
+    }
     byId("refresh").disabled = !folder;
+    byId("refresh").removeAttribute("aria-busy");
+    if (pendingScanPath) {
+      const next = pendingScanPath;
+      pendingScanPath = null;
+      scan(next);
+    }
   }
 }
 
@@ -789,13 +1099,13 @@ async function showFolderHistory() {
   historyList.hidden = false;
   historyToggle.setAttribute("aria-expanded", "true");
   try {
-    const paths = await api("/api/folder-history", undefined, request.signal);
+    const { pinned, recent } = await api("/api/projects", undefined, request.signal);
     if (request.signal.aborted) return;
-    if (!paths.length) {
+    if (!pinned.length && !recent.length && !folder) {
       status.textContent = "暂无可用的历史路径";
       return;
     }
-    const buttons = paths.map(path => {
+    function folderButton(path) {
       const button = document.createElement("button");
       button.type = "button";
       button.textContent = path;
@@ -805,8 +1115,47 @@ async function showFolderHistory() {
         scan(path);
       });
       return button;
-    });
-    historyList.replaceChildren(...buttons);
+    }
+    function pinButton(path, value) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "project-pin";
+      button.textContent = value ? "置顶当前项目" : "取消置顶";
+      if (!value) button.setAttribute("aria-label", `取消置顶 ${path}`);
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        try {
+          await api("/api/folder-pin", { folder: path, pinned: value });
+          if (!historyList.hidden) {
+            historyToggle.focus();
+            await showFolderHistory();
+          }
+        } catch (error) {
+          notice(error.message);
+          button.disabled = false;
+        }
+      });
+      return button;
+    }
+    function heading(label) {
+      const element = document.createElement("p");
+      element.className = "project-heading";
+      element.textContent = label;
+      return element;
+    }
+    const content = document.createDocumentFragment();
+    if (folder && !pinned.includes(folder)) content.append(pinButton(folder, true));
+    if (pinned.length) content.append(heading("置顶项目"));
+    for (const path of pinned) {
+      const row = document.createElement("div");
+      row.className = "project-row";
+      row.append(folderButton(path), pinButton(path, false));
+      content.append(row);
+    }
+    const other = recent.filter(path => !pinned.includes(path));
+    if (other.length) content.append(heading("最近访问"));
+    for (const path of other) content.append(folderButton(path));
+    historyList.replaceChildren(content);
   } catch (error) {
     if (!request.signal.aborted) status.textContent = error.message;
   }
@@ -856,7 +1205,7 @@ async function browseFolder(path) {
 }
 
 function openPicker() {
-  if (scanning || picker.open) return;
+  if (picker.open) return;
   const desktop = window.webkit?.messageHandlers?.chooseFolder;
   if (desktop) {
     desktop.postMessage(null);
@@ -1019,6 +1368,10 @@ viewerElement.addEventListener("gesturechange", event => {
 
 function nativeMagnify(factor, x, y) {
   if (startup.isConnected) return;
+  if (comparison.open) {
+    comparison.magnify(factor, x, y);
+    return;
+  }
   const rect = viewerElement.getBoundingClientRect();
   if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
     zoomBy(factor, worldPoint(x, y), true);
@@ -1035,10 +1388,23 @@ document.addEventListener("keydown", event => {
   if (startup.isConnected) return;
   option = event.altKey;
   updateCursor();
-  if (picker.open || event.target.closest?.("input, textarea, [contenteditable]")) return;
+  if (picker.open || event.target.closest?.("input, textarea, select, [contenteditable]")) return;
   const key = event.key.toLowerCase();
   const command = event.metaKey || event.ctrlKey;
-  if (!command && !event.altKey && key === " " && !event.target.closest?.(".shelf-row, .folder-form button")) {
+  if (comparison.open && !event.altKey) {
+    if (key === "escape") { event.preventDefault(); closeComparison(); }
+    else if (command && key === "0") { event.preventDefault(); comparison.fit(); }
+    else if (command && key === "1") { event.preventDefault(); comparison.actualSize(); }
+    else if (command && ["+", "=", "-"].includes(key)) {
+      event.preventDefault();
+      comparison.zoomBy(key === "-" ? 0.8 : 1.25);
+    } else if (command && key === "r" && folder) {
+      event.preventDefault();
+      scan(folder);
+    }
+    return;
+  }
+  if (!command && !event.altKey && key === " " && !event.target.closest?.("button, summary")) {
     event.preventDefault();
     space = true;
     updateCursor();
@@ -1062,6 +1428,8 @@ document.addEventListener("keyup", event => {
   updateCursor();
 });
 window.addEventListener("blur", resetModifiers);
+window.addEventListener("focus", scheduleFocusScan);
+document.addEventListener("visibilitychange", scheduleFocusScan);
 
 viewer.addHandler("update-viewport", drawWithTiles);
 viewer.addHandler("animation", scheduleVisible);
@@ -1094,10 +1462,37 @@ listWindow.addEventListener("click", event => {
 documentList.addEventListener("scroll", () => {
   if (!listFrame) listFrame = requestAnimationFrame(renderList);
 }, { passive: true });
-byId("board-search").addEventListener("input", () => {
+function filterScope() {
   documentList.scrollTop = 0;
-  rebuildRows();
+  rebuildScope({ focus: true });
+}
+searchInput.addEventListener("input", filterScope);
+scopeForm.addEventListener("input", filterScope);
+scopeForm.addEventListener("submit", event => event.preventDefault());
+byId("scope-clear").addEventListener("click", clearScope);
+byId("scope-clear-empty").addEventListener("click", clearScope);
+byId("project-changes").addEventListener("toggle", event => {
+  if (event.target.open) renderChangeList();
 });
+byId("scope").addEventListener("keydown", event => {
+  if (event.key === "Escape" && byId("scope").open) {
+    event.stopPropagation();
+    byId("scope").open = false;
+    byId("scope-toggle").focus();
+  }
+});
+document.addEventListener("pointerdown", event => {
+  const scope = byId("scope");
+  if (scope.open && !scope.contains(event.target)) scope.open = false;
+  const changes = byId("project-changes");
+  if (changes.open && !changes.contains(event.target)) changes.open = false;
+});
+byId("assign-a").addEventListener("click", () => assignCompareBoard(0));
+byId("assign-b").addEventListener("click", () => assignCompareBoard(1));
+byId("open-compare").addEventListener("click", openComparison);
+byId("close-compare").addEventListener("click", () => closeComparison());
+byId("fit-compare").addEventListener("click", () => comparison.fit());
+byId("actual-compare").addEventListener("click", () => comparison.actualSize());
 byId("open-photoshop").addEventListener("click", async () => {
   const board = selectedBoard;
   if (!board) return;

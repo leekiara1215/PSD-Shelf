@@ -47,6 +47,13 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard ready, panel == nil, !quitting else { return }
+        Task { @MainActor [weak self] in
+            _ = try? await self?.webView.evaluateJavaScript("scheduleFocusScan()")
+        }
+    }
+
     private func configureMenus() {
         let bar = NSMenu()
         let app = NSMenuItem()

@@ -54,6 +54,7 @@ class CacheStore:
                 PRIMARY KEY(folder, name)
             )""")
             db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS pinned_folders (folder TEXT NOT NULL UNIQUE)")
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'folder_history'").fetchone():
                 db.execute("CREATE TABLE folder_history (folder TEXT NOT NULL UNIQUE)")
                 db.execute("INSERT INTO folder_history SELECT DISTINCT folder FROM documents ORDER BY folder DESC")
@@ -93,6 +94,18 @@ class CacheStore:
     def folder_history(self):
         with self.transaction(self.index) as db:
             return [folder for (folder,) in db.execute("SELECT folder FROM folder_history ORDER BY rowid DESC")]
+
+    def pinned_folders(self):
+        with self.transaction(self.index) as db:
+            return [folder for (folder,) in db.execute("SELECT folder FROM pinned_folders ORDER BY rowid DESC")]
+
+    def set_folder_pin(self, folder, pinned):
+        with self.transaction(self.index) as db:
+            if pinned:
+                db.execute("INSERT OR IGNORE INTO pinned_folders VALUES (?)", (folder,))
+            else:
+                db.execute("DELETE FROM pinned_folders WHERE folder = ?", (folder,))
+            return [path for (path,) in db.execute("SELECT folder FROM pinned_folders ORDER BY rowid DESC")]
 
     def save_scan(self, folder, changed, removed):
         with self.transaction(self.index) as db:

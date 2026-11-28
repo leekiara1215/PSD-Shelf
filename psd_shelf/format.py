@@ -319,6 +319,10 @@ def parse_document(path):
             problem = "无法识别合成预览的压缩方式"
         elif mode not in (1, 3) or depth not in (8, 16, 32) or channels < (3 if mode == 3 else 1):
             problem = "此版本支持 8／16／32 位 RGB 和灰度合成预览"
+        elif compression == 0 and reader.end - reader.pos < (width * depth // 8) * height * channels:
+            raise FormatError("RAW 合成图数据不完整")
+        elif compression == 1 and reader.end - reader.pos < (2 if version == 1 else 4) * height * channels:
+            raise FormatError("RLE 合成图行索引不完整")
         if failed and not boards and not problem:
             problem = "没有可读取的画板坐标"
         warning = f"{failed} 个画板的坐标无法读取" if failed and boards else ""

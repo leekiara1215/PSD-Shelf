@@ -8,6 +8,7 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
   <script defer src="/vendor/openseadragon.min.js"></script>
+  <script defer src="/compare.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -24,8 +25,8 @@
       <div class="folder-field" id="folder-field">
         <label class="sr-only" for="folder">文件夹路径，按回车切换</label>
         <input id="folder" placeholder="输入文件夹路径，按回车切换" title="输入路径后按回车切换" autocomplete="off" spellcheck="false">
-        <button id="folder-history-toggle" type="button" aria-label="历史路径" title="历史路径" aria-expanded="false" aria-controls="folder-history"></button>
-        <div class="folder-history" id="folder-history" role="group" aria-label="最近访问的文件夹" hidden></div>
+        <button id="folder-history-toggle" type="button" aria-label="项目与历史路径" title="项目与历史路径" aria-expanded="false" aria-controls="folder-history"></button>
+        <div class="folder-history" id="folder-history" role="group" aria-label="项目与历史路径" hidden></div>
       </div>
       <button id="open-folder" type="button" title="在系统文件管理器中打开" disabled>打开路径</button>
       <button id="refresh" type="button" disabled title="检查新增、修改和删除的文件">刷新</button>
@@ -35,11 +36,36 @@
   <div class="workspace" inert>
     <aside class="sidebar" aria-label="文件和画板">
       <div class="sidebar-heading"><h2>全部画板</h2><span id="counts"></span></div>
-      <input class="board-search" id="board-search" type="search" placeholder="搜索画板或文件" aria-label="搜索画板或文件">
+      <div class="search-controls">
+        <input class="board-search" id="board-search" type="search" placeholder="搜索画板或文件" aria-label="搜索画板或文件">
+        <details class="scope" id="scope">
+          <summary id="scope-toggle">筛选</summary>
+          <form id="scope-form" class="scope-form">
+            <label class="full">子目录<select id="scope-folder"><option value="">全部目录</option></select></label>
+            <label>宽度（px）<input id="scope-width" type="number" min="1" step="1" inputmode="numeric" placeholder="不限"></label>
+            <label>高度（px）<input id="scope-height" type="number" min="1" step="1" inputmode="numeric" placeholder="不限"></label>
+            <label>文件格式<select id="scope-format"><option value="">全部</option><option value="psd">PSD</option><option value="psb">PSB</option></select></label>
+            <label>预览状态<select id="scope-status"><option value="">全部</option><option value="ready">可用</option><option value="waiting">待准备或解码</option><option value="unavailable">受限或不可用</option></select></label>
+            <label>修改日期起<input id="scope-date" type="date"></label>
+            <label>排序<select id="scope-sort"><option value="">默认顺序</option><option value="modified">最近修改</option></select></label>
+            <button type="button" id="scope-clear" class="subtle full">清除筛选，回到项目总览</button>
+          </form>
+        </details>
+      </div>
+      <details id="project-changes" class="project-changes" hidden>
+        <summary id="change-summary">项目变更</summary>
+        <div id="change-list" aria-label="最近一次有变更的扫描"></div>
+      </details>
       <div class="documents" id="documents"></div>
       <section class="metrics" aria-label="所选文件的预览状态">
         <h2>预览状态</h2>
         <div id="details" aria-live="polite">选择画板查看预览状态</div>
+        <div class="compare-actions" role="group" aria-label="画板对比">
+          <button id="assign-a" type="button" class="subtle" disabled>设为 A</button>
+          <button id="assign-b" type="button" class="subtle" disabled>设为 B</button>
+          <button id="open-compare" type="button" class="subtle" disabled>打开对比</button>
+        </div>
+        <p id="compare-selection" hidden></p>
         <button id="open-photoshop" class="primary photoshop" type="button" hidden>在 Photoshop 中打开</button>
       </section>
     </aside>
@@ -51,6 +77,7 @@
         <h2>打开设计文件夹</h2>
         <p>把 PSD 和 PSB 的画板放在一张画布上浏览。</p>
         <button class="primary" id="choose-empty" type="button">选取文件夹</button>
+        <button class="subtle" id="scope-clear-empty" type="button" hidden>清除筛选</button>
       </div>
       <div class="scan-progress" id="scan-progress" hidden>
         <div class="scan-animation" aria-hidden="true">
@@ -76,6 +103,28 @@
           <button type="button" id="fit" title="适合窗口">总览</button>
         </div>
       </div>
+      <section id="comparison" class="comparison" aria-label="双画板对比" hidden>
+        <header class="compare-toolbar">
+          <button id="close-compare" type="button" class="subtle">返回画布</button>
+          <div class="compare-controls" role="group" aria-label="对比视图操作">
+            <label><input id="link-compare" type="checkbox" checked> 联动视图</label>
+            <button id="fit-compare" type="button" class="subtle">分别适合窗口</button>
+            <button id="actual-compare" type="button" class="subtle" aria-label="两侧原始大小">100%</button>
+          </div>
+        </header>
+        <div class="compare-grid">
+          <section class="compare-pane" aria-label="画板 A">
+            <header><span class="compare-slot">A</span><div><h2>画板 A</h2><p></p></div></header>
+            <div class="compare-stage"><canvas aria-hidden="true"></canvas><div class="compare-viewer" aria-label="画板 A 预览"></div></div>
+            <footer><span class="compare-quality" role="status"></span><output aria-label="画板 A 缩放比例"></output></footer>
+          </section>
+          <section class="compare-pane" aria-label="画板 B">
+            <header><span class="compare-slot">B</span><div><h2>画板 B</h2><p></p></div></header>
+            <div class="compare-stage"><canvas aria-hidden="true"></canvas><div class="compare-viewer" aria-label="画板 B 预览"></div></div>
+            <footer><span class="compare-quality" role="status"></span><output aria-label="画板 B 缩放比例"></output></footer>
+          </section>
+        </div>
+      </section>
     </main>
   </div>
   <dialog id="folder-picker" aria-labelledby="picker-title">
