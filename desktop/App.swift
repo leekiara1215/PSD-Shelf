@@ -26,7 +26,8 @@ final class CanvasWebView: WKWebView {
     }
 }
 
-final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler {
+final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKDownloadDelegate,
+                      WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
     private var window: NSWindow!
     private var webView: WKWebView!
     private var startupView: WKWebView?
@@ -39,6 +40,7 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
     private var ready = false
     private var panel: NSOpenPanel?
     private var quitting = false
+    private var downloadFiles: [ObjectIdentifier: URL] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         configureMenus()
@@ -95,6 +97,7 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         configuration.userContentController.add(self, name: "chooseFolder")
         configuration.userContentController.add(self, name: "openInPhotoshop")
         configuration.userContentController.add(self, name: "shelfStartup")
+        configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "copyReference")
         webView = CanvasWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
         webView.translatesAutoresizingMaskIntoConstraints = false
@@ -158,7 +161,10 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         process.executableURL = executable
         let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PSD Shelf/Library", isDirectory: true)
-        process.arguments = ["--port", "0", "--desktop", "--persistent-cache", cache.path]
+        let libraryData = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("PSD Shelf", isDirectory: true)
+        process.arguments = ["--port", "0", "--desktop", "--persistent-cache", cache.path,
+                             "--library-data", libraryData.path]
         process.standardOutput = stdout
         process.standardError = FileHandle.standardError
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -243,7 +249,86 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
             decisionHandler(.cancel)
             return
         }
-        decisionHandler(.allow)
+        decisionHandler(url.path.hasPrefix("/download/") ? .download : .allow)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                  suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        guard let responseURL = response.url, let serverURL,
+              responseURL.host == serverURL.host, responseURL.port == serverURL.port,
+              let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            completionHandler(nil)
+            showAlert("无法下载参考图", "导出可能已过期，请重新生成。")
+            return
+        }
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent("psd-shelf-" + UUID().uuidString)
+        do {
+            try files.createDirectory(at: directory, withIntermediateDirectories: false,
+                                      attributes: [.posixPermissions: 0o700])
+            let name = (suggestedFilename as NSString).lastPathComponent
+            let file = directory.appendingPathComponent(name.isEmpty ? "PSD Shelf 导出" : name)
+            downloadFiles[ObjectIdentifier(download)] = file
+            completionHandler(file)
+        } catch {
+            completionHandler(nil)
+            showAlert("无法暂存导出文件", error.localizedDescription)
+        }
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let file = downloadFiles.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        let save = NSSavePanel()
+        save.nameFieldStringValue = file.lastPathComponent
+        save.canCreateDirectories = true
+        save.beginSheetModal(for: window) { [weak self] result in
+            let files = FileManager.default
+            defer { try? files.removeItem(at: file.deletingLastPathComponent()) }
+            guard result == .OK, let target = save.url else { return }
+            do {
+                let scratch = try files.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                            appropriateFor: target, create: true)
+                defer { try? files.removeItem(at: scratch) }
+                let staged = scratch.appendingPathComponent(target.lastPathComponent)
+                try files.copyItem(at: file, to: staged)
+                if files.fileExists(atPath: target.path) {
+                    _ = try files.replaceItemAt(target, withItemAt: staged)
+                } else {
+                    try files.moveItem(at: staged, to: target)
+                }
+            } catch {
+                self?.showAlert("无法保存导出文件", error.localizedDescription)
+            }
+        }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        if let file = downloadFiles.removeValue(forKey: ObjectIdentifier(download)) {
+            try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+            if !quitting { showAlert("导出下载失败", error.localizedDescription) }
+        }
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        guard message.name == "copyReference", message.frameInfo.isMainFrame, ready, !quitting,
+              let text = message.body as? String, text.utf8.count <= 24_000_000,
+              let data = Data(base64Encoded: text),
+              data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) else {
+            replyHandler(nil, "参考图无效")
+            return
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if pasteboard.setData(data, forType: .png) {
+            replyHandler(true, nil)
+        } else {
+            replyHandler(nil, "无法复制参考图")
+        }
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {

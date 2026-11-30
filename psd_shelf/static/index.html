@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/style.css">
   <script defer src="/vendor/openseadragon.min.js"></script>
   <script defer src="/compare.js"></script>
+  <script defer src="/library.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -35,7 +36,10 @@
   </header>
   <div class="workspace" inert>
     <aside class="sidebar" aria-label="文件和画板">
-      <div class="sidebar-heading"><h2>全部画板</h2><span id="counts"></span></div>
+      <div class="sidebar-heading">
+        <h2>全部画板</h2>
+        <button type="button" id="open-collections" class="quiet" aria-controls="collections" aria-expanded="false" disabled>收藏与集合</button>
+      </div>
       <div class="search-controls">
         <input class="board-search" id="board-search" type="search" placeholder="搜索画板或文件" aria-label="搜索画板或文件">
         <details class="scope" id="scope">
@@ -52,6 +56,7 @@
           </form>
         </details>
       </div>
+      <div class="list-summary"><span id="counts"></span><span id="batch-indicator" hidden>批量选择中</span></div>
       <details id="project-changes" class="project-changes" hidden>
         <summary id="change-summary">项目变更</summary>
         <div id="change-list" aria-label="最近一次有变更的扫描"></div>
@@ -60,72 +65,170 @@
       <section class="metrics" aria-label="所选文件的预览状态">
         <h2>预览状态</h2>
         <div id="details" aria-live="polite">选择画板查看预览状态</div>
-        <div class="compare-actions" role="group" aria-label="画板对比">
-          <button id="assign-a" type="button" class="subtle" disabled>设为 A</button>
-          <button id="assign-b" type="button" class="subtle" disabled>设为 B</button>
-          <button id="open-compare" type="button" class="subtle" disabled>打开对比</button>
-        </div>
-        <p id="compare-selection" hidden></p>
-        <button id="open-photoshop" class="primary photoshop" type="button" hidden>在 Photoshop 中打开</button>
+        <button id="open-photoshop" class="subtle photoshop" type="button" hidden>在 Photoshop 中打开</button>
       </section>
     </aside>
-    <main class="stage" id="stage" aria-label="画板画布">
-      <canvas id="board-backgrounds" aria-hidden="true"></canvas>
-      <div id="viewer" aria-label="画板浏览。空格拖动，双指滑动，Option 滚轮缩放"></div>
-      <div class="empty" id="empty">
-        <div class="empty-icon" aria-hidden="true"><i></i><i></i><i></i></div>
-        <h2>打开设计文件夹</h2>
-        <p>把 PSD 和 PSB 的画板放在一张画布上浏览。</p>
-        <button class="primary" id="choose-empty" type="button">选取文件夹</button>
-        <button class="subtle" id="scope-clear-empty" type="button" hidden>清除筛选</button>
-      </div>
-      <div class="scan-progress" id="scan-progress" hidden>
-        <div class="scan-animation" aria-hidden="true">
-          <video id="scan-cat" width="840" height="412" muted loop playsinline preload="none" tabindex="-1"></video>
+    <div class="work-area">
+      <header class="board-bar" id="board-bar">
+        <div class="board-identity">
+          <h2 id="active-board-name">画布总览</h2>
+          <p id="active-board-meta" hidden></p>
         </div>
-        <div class="scan-progress-body">
-          <div class="scan-progress-text"><strong id="scan-title"></strong><span id="scan-count" role="status"></span></div>
-          <progress id="scan-meter" aria-label="索引进度"></progress>
+        <div class="board-actions" role="group" aria-label="画板操作">
+          <button id="toggle-favorite" type="button" class="quiet" aria-pressed="false" disabled><span id="favorite-mark" aria-hidden="true">☆</span> 收藏</button>
+          <button id="add-to-collection" type="button" class="quiet" aria-controls="collections" aria-expanded="false" disabled>加入集合</button>
+          <button id="open-compare" type="button" class="subtle" aria-controls="compare-tray" aria-expanded="false" disabled>对比</button>
+          <button id="open-export" type="button" class="primary" aria-controls="export-panel" aria-expanded="false" disabled>导出</button>
         </div>
-      </div>
-      <p id="notice" class="notice" role="status" hidden></p>
-      <div class="stage-footer">
-        <div class="canvas-tools" aria-label="画布工具">
-          <button type="button" id="select-tool" title="选择 (V)">选择</button>
-          <button type="button" id="hand-tool" title="抓手 (H) · 按住空格临时切换">抓手</button>
-          <button type="button" id="zoom-tool" title="缩放 (Z) · 左右拖动，Option 点击缩小">缩放</button>
-          <label title="切换滚轮和触控板滚动的默认行为"><input type="checkbox" id="wheel-zoom"> 滚轮缩放</label>
+      </header>
+      <section class="compare-tray" id="compare-tray" aria-label="选择对比画板" hidden>
+        <div class="compare-picks" id="compare-picks">
+          <div class="compare-pick"><span class="compare-slot" aria-hidden="true">A</span><span id="compare-pick-a"></span><button class="quiet icon-button" id="remove-compare-a" type="button" aria-label="移除左侧画板">×</button></div>
+          <div class="compare-pick"><span class="compare-slot" aria-hidden="true">B</span><span id="compare-pick-b"></span><button class="quiet icon-button" id="remove-compare-b" type="button" aria-label="移除右侧画板">×</button></div>
         </div>
-        <div class="zoom" aria-label="画布缩放">
-          <button type="button" id="zoom-out" aria-label="缩小">−</button>
-          <button type="button" id="zoom-number" aria-label="原始大小" title="原始大小">100%</button>
-          <button type="button" id="zoom-in" aria-label="放大">+</button>
-          <button type="button" id="fit" title="适合窗口">总览</button>
-        </div>
-      </div>
-      <section id="comparison" class="comparison" aria-label="双画板对比" hidden>
-        <header class="compare-toolbar">
-          <button id="close-compare" type="button" class="subtle">返回画布</button>
-          <div class="compare-controls" role="group" aria-label="对比视图操作">
-            <label><input id="link-compare" type="checkbox" checked> 联动视图</label>
-            <button id="fit-compare" type="button" class="subtle">分别适合窗口</button>
-            <button id="actual-compare" type="button" class="subtle" aria-label="两侧原始大小">100%</button>
-          </div>
-        </header>
-        <div class="compare-grid">
-          <section class="compare-pane" aria-label="画板 A">
-            <header><span class="compare-slot">A</span><div><h2>画板 A</h2><p></p></div></header>
-            <div class="compare-stage"><canvas aria-hidden="true"></canvas><div class="compare-viewer" aria-label="画板 A 预览"></div></div>
-            <footer><span class="compare-quality" role="status"></span><output aria-label="画板 A 缩放比例"></output></footer>
-          </section>
-          <section class="compare-pane" aria-label="画板 B">
-            <header><span class="compare-slot">B</span><div><h2>画板 B</h2><p></p></div></header>
-            <div class="compare-stage"><canvas aria-hidden="true"></canvas><div class="compare-viewer" aria-label="画板 B 预览"></div></div>
-            <footer><span class="compare-quality" role="status"></span><output aria-label="画板 B 缩放比例"></output></footer>
-          </section>
+        <p id="compare-hint" role="status"></p>
+        <div class="compare-tray-actions">
+          <button id="start-compare" type="button" class="primary">开始对比</button>
+          <button id="clear-compare" type="button" class="quiet icon-button" aria-label="退出对比选择" title="退出对比选择">×</button>
         </div>
       </section>
-    </main>
+      <div class="preview-layout" id="preview-layout">
+        <main class="stage" id="stage" aria-label="画板画布">
+          <canvas id="board-backgrounds" aria-hidden="true"></canvas>
+          <div id="viewer" aria-label="画板浏览。空格拖动，双指滑动，Option 滚轮缩放"></div>
+          <div class="board-loader" id="board-loader" aria-hidden="true" hidden>
+            <div class="board-load-caption">
+              <strong id="board-load-label"></strong>
+              <span id="board-load-percent" hidden></span>
+            </div>
+          </div>
+          <div class="empty" id="empty">
+            <div class="empty-icon" aria-hidden="true"><i></i><i></i><i></i></div>
+            <h2>打开设计文件夹</h2>
+            <p>把 PSD 和 PSB 的画板放在一张画布上浏览。</p>
+            <button class="primary" id="choose-empty" type="button">选取文件夹</button>
+            <button class="subtle" id="scope-clear-empty" type="button" hidden>清除筛选</button>
+          </div>
+          <div class="scan-progress" id="scan-progress" hidden>
+            <div class="scan-animation" aria-hidden="true">
+              <video id="scan-cat" width="840" height="412" muted loop playsinline preload="none" tabindex="-1"></video>
+            </div>
+            <div class="scan-progress-body">
+              <div class="scan-progress-text"><strong id="scan-title"></strong><span id="scan-count" role="status"></span></div>
+              <progress id="scan-meter" aria-label="索引进度"></progress>
+            </div>
+          </div>
+          <p id="notice" class="notice" role="status" hidden></p>
+          <div class="stage-footer">
+            <div class="canvas-tools" aria-label="画布工具">
+              <button type="button" id="select-tool" title="选择 (V)">选择</button>
+              <button type="button" id="hand-tool" title="抓手 (H) · 按住空格临时切换">抓手</button>
+              <button type="button" id="zoom-tool" title="缩放 (Z) · 左右拖动，Option 点击缩小">缩放</button>
+              <label title="切换滚轮和触控板滚动的默认行为"><input type="checkbox" id="wheel-zoom"> 滚轮缩放</label>
+            </div>
+            <div class="zoom" aria-label="画布缩放">
+              <button type="button" id="zoom-out" aria-label="缩小">−</button>
+              <button type="button" id="zoom-number" aria-label="原始大小" title="原始大小">100%</button>
+              <button type="button" id="zoom-in" aria-label="放大">+</button>
+              <button type="button" id="fit" title="适合窗口">总览</button>
+            </div>
+          </div>
+          <section id="comparison" class="comparison" aria-label="双画板对比" hidden>
+            <header class="compare-toolbar">
+              <button id="close-compare" type="button" class="subtle">返回画布</button>
+              <div class="compare-controls" role="group" aria-label="对比视图操作">
+                <label><input id="link-compare" type="checkbox" checked> 联动视图</label>
+                <button id="fit-compare" type="button" class="subtle">分别适合窗口</button>
+                <button id="actual-compare" type="button" class="subtle" aria-label="两侧原始大小">100%</button>
+              </div>
+            </header>
+            <div class="compare-grid">
+              <section class="compare-pane" aria-label="画板 A">
+                <header><span class="compare-slot">A</span><div><h2>画板 A</h2><p></p></div></header>
+                <div class="compare-stage"><canvas aria-hidden="true"></canvas><div class="compare-viewer" aria-label="画板 A 预览"></div></div>
+                <footer><span class="compare-quality" role="status"></span><output aria-label="画板 A 缩放比例"></output></footer>
+              </section>
+              <section class="compare-pane" aria-label="画板 B">
+                <header><span class="compare-slot">B</span><div><h2>画板 B</h2><p></p></div></header>
+                <div class="compare-stage"><canvas aria-hidden="true"></canvas><div class="compare-viewer" aria-label="画板 B 预览"></div></div>
+                <footer><span class="compare-quality" role="status"></span><output aria-label="画板 B 缩放比例"></output></footer>
+              </section>
+            </div>
+          </section>
+        </main>
+        <aside class="work-panel" id="collections" aria-labelledby="collections-title" hidden>
+          <header class="panel-header">
+            <h2 id="collections-title">收藏与集合</h2>
+            <button type="button" class="quiet icon-button" data-close aria-label="关闭收藏与集合" title="关闭">×</button>
+          </header>
+          <div class="panel-body">
+            <div id="collection-manager" class="panel-stack">
+              <div class="panel-section-heading"><label for="collection-select">当前集合</label><button type="button" id="collection-new" class="quiet">新建集合</button></div>
+              <select id="collection-select"></select>
+              <div class="collection-controls" id="collection-management" hidden>
+                <button type="button" id="collection-rename" class="quiet">重命名</button>
+                <button type="button" id="collection-delete" class="quiet">删除集合</button>
+              </div>
+              <ul id="collection-items" class="library-list" aria-label="集合中的画板"></ul>
+            </div>
+            <div id="collection-destination" class="panel-stack" hidden>
+              <p class="panel-note" id="collection-active"></p>
+              <ul id="collection-choices" class="library-list" aria-label="可加入的集合"></ul>
+              <button type="button" id="collection-create-add" class="subtle">新建集合并加入</button>
+            </div>
+            <form class="panel-stack collection-editor" id="collection-form" hidden>
+              <label for="collection-name">集合名称</label>
+              <input id="collection-name" type="text" maxlength="60" required>
+              <div class="collection-controls">
+                <button type="button" class="quiet" id="collection-cancel-edit">取消</button>
+                <button type="submit" class="primary" id="collection-save">保存</button>
+              </div>
+            </form>
+            <p class="panel-status" id="collection-status" role="status" hidden></p>
+          </div>
+        </aside>
+        <aside class="work-panel" id="export-panel" aria-labelledby="export-title" hidden>
+          <header class="panel-header">
+            <h2 id="export-title">导出画板</h2>
+            <button type="button" class="quiet icon-button" data-close aria-label="关闭导出面板" title="关闭">×</button>
+          </header>
+          <div class="panel-body">
+            <fieldset id="export-scope" class="panel-stack">
+              <legend>导出范围</legend>
+              <div class="scope-switch">
+                <label><input type="radio" name="export-scope" value="current" checked><span>当前画板</span></label>
+                <label><input type="radio" name="export-scope" value="batch"><span>批量选择</span></label>
+              </div>
+            </fieldset>
+            <section class="panel-stack" aria-labelledby="export-count">
+              <div class="panel-section-heading">
+                <h3 id="export-count">当前画板</h3>
+                <button type="button" id="export-clear" class="quiet" hidden>清空</button>
+              </div>
+              <p id="export-empty" class="panel-note" hidden></p>
+              <ul id="export-items" class="library-list export-items" aria-label="待导出的画板"></ul>
+            </section>
+            <fieldset id="export-formats" class="panel-stack">
+              <legend>文件格式</legend>
+              <label class="format-option"><input name="export-format" type="radio" value="png"><span><strong>PNG 参考图</strong><small>单张图片，最长边 2048 px</small></span></label>
+              <label class="format-option"><input name="export-format" type="radio" value="zip"><span><strong>逐张 PNG + 清单</strong><small>每张画板一张图，打包为 ZIP</small></span></label>
+              <label class="format-option"><input name="export-format" type="radio" value="grid"><span><strong>网格图 + 清单</strong><small>缩略图排在一张图中，打包为 ZIP</small></span></label>
+              <label class="format-option"><input name="export-format" type="radio" value="manifest"><span><strong>仅交接清单</strong><small>记录源文件、画板尺寸和坐标（.md）</small></span></label>
+            </fieldset>
+            <p id="export-status" class="panel-status" role="status" hidden></p>
+            <details id="export-result" hidden>
+              <summary>查看导出详情</summary>
+              <ul id="export-results" class="library-list" aria-label="本次导出结果"></ul>
+            </details>
+          </div>
+          <footer class="panel-footer">
+            <button type="button" id="export-copy" class="subtle">复制图片</button>
+            <button type="button" id="export-submit" class="primary">导出 PNG</button>
+            <a id="export-download" class="quiet export-download" download hidden>再次下载</a>
+          </footer>
+        </aside>
+      </div>
+    </div>
   </div>
   <dialog id="folder-picker" aria-labelledby="picker-title">
     <div class="picker-header">

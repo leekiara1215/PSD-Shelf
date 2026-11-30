@@ -5,6 +5,7 @@ const startup = byId("startup-screen");
 const stage = byId("stage");
 const viewerElement = byId("viewer");
 const backgrounds = byId("board-backgrounds");
+const boardLoader = byId("board-loader");
 const context = backgrounds.getContext("2d");
 const documentList = byId("documents");
 const details = byId("details");
@@ -30,6 +31,7 @@ const ROW_HEIGHT = 40;
 const DETAIL_MIN = 36;
 const TILE_SOURCES = 48;
 const OVERVIEW_BUDGET = 160;
+const BOARD_LOADER_DELAY = 180;
 const codecNames = ["RAW", "RLE", "ZIP", "ZIP + 预测"];
 const mounted = new Set();
 const thumbnailCache = new Map();
@@ -58,6 +60,7 @@ let rows = [];
 let selection = null;
 let selectedBoard = null;
 let compareBoards = [null, null];
+let choosingComparison = false;
 let totalBounds = null;
 let spatial = null;
 let overview = null;
@@ -65,6 +68,8 @@ let folder = "";
 let generation = 0;
 let frame = 0;
 let listFrame = 0;
+let loadingBoard = null;
+let boardLoaderTimer;
 let requestTimer;
 let noticeTimer;
 let scanning = false;
@@ -81,6 +86,25 @@ let pickerRequest = 0;
 let interested = [];
 let interestKey = "";
 let interestRequest = 0;
+
+const library = new BoardLibrary({
+  currentBoard: () => selectedBoard,
+  lookup: (id, index) => {
+    const doc = docsById.get(id);
+    return doc && !doc.sourceUnverified ? doc.items?.[index] : null;
+  },
+  locate: board => {
+    closeComparison(false);
+    if (!scopedDocuments.get(board.doc)?.includes(board)) clearScope();
+    selectDocument(board.doc, board);
+  },
+  redraw: renderList,
+  leaveComparison: () => {
+    choosingComparison = false;
+    if (comparison.open) closeComparison(false);
+    else renderCompareControls();
+  },
+});
 
 const listSpacer = document.createElement("div");
 const listWindow = document.createElement("div");
@@ -219,6 +243,7 @@ function setCatalog(catalog, { background = false, trackChanges = false, retry =
     scopeForm.reset();
     searchInput.value = "";
     compareBoards = [null, null];
+    choosingComparison = false;
     closeComparison(false);
     changeEntries.clear();
     changeWarnings = 0;
@@ -256,6 +281,7 @@ function setCatalog(catalog, { background = false, trackChanges = false, retry =
   if (compareBoards[0] === compareBoards[1]) compareBoards[1] = null;
   comparison.update(compareBoards, trackChanges);
   const changesRecorded = trackChanges && recordChanges(catalog, Boolean(retry));
+  library.selectProject(folder, sceneChanged);
   if (sceneChanged || changesRecorded || (previewCategoryChanged && byId("scope-status").value)) {
     rebuildScope({ focus: !sameFolder || !hadScene });
   } else {
@@ -469,6 +495,12 @@ function renderList() {
     const name = document.createElement("span");
     name.textContent = item?.name || doc.name;
     title.append(name);
+    if (item) {
+      const tag = document.createElement("span");
+      tag.className = "row-tag";
+      title.append(tag);
+      updateCompareTag(tag, item);
+    }
     const change = item ? null : changeEntries.get(doc.name);
     if (change) {
       const mark = document.createElement("strong");
@@ -481,13 +513,30 @@ function renderList() {
     note.textContent = item ? `${item.record.width} × ${item.record.height}`
       : `${scopedDocuments.get(doc).length} 个画板${doc.size ? " · " + displayBytes(doc.size) : ""}`;
     button.append(title, note);
-    content.append(button);
+    const checkbox = item && library.checkbox(item);
+    if (checkbox) {
+      const line = document.createElement("div");
+      line.className = "shelf-multi-row";
+      line.append(checkbox, button);
+      content.append(line);
+    } else {
+      content.append(button);
+    }
   }
   listWindow.replaceChildren(content);
 }
 
 function updateSelection() {
   renderDetails();
+  const identity = byId("active-board-name");
+  const metadata = byId("active-board-meta");
+  identity.textContent = selectedBoard?.name || "画布总览";
+  identity.title = selectedBoard?.name || "";
+  metadata.textContent = selectedBoard ?
+    `${selectedBoard.doc.name} · ${selectedBoard.record.width} × ${selectedBoard.record.height} px` : "";
+  metadata.title = metadata.textContent;
+  metadata.hidden = !selectedBoard;
+  library.renderActions();
   renderCompareControls();
   byId("open-photoshop").hidden = !selectedBoard || selection.sourceUnverified ||
     !window.webkit?.messageHandlers?.openInPhotoshop;
@@ -497,36 +546,68 @@ function updateSelection() {
   }
 }
 
-function renderCompareControls() {
-  for (const [index, label] of ["a", "b"].entries()) {
-    const button = byId("assign-" + label);
-    button.disabled = !selectedBoard || selectedBoard.doc.sourceUnverified;
-    button.setAttribute("aria-pressed", String(Boolean(selectedBoard && selectedBoard === compareBoards[index])));
-  }
-  byId("open-compare").disabled = !compareBoards.every(Boolean) || comparison.open;
-  const status = byId("compare-selection");
-  status.hidden = !compareBoards.some(Boolean);
-  status.textContent = compareBoards.map((board, i) =>
-    `${i === 0 ? "A" : "B"} · ${board?.name || "未选择"}`).join(" / ");
-  status.title = compareBoards.map((board, i) => board
-    ? `${i === 0 ? "A" : "B"} · ${board.name} · ${board.doc.name}` : "").filter(Boolean).join("\n");
+function updateCompareTag(tag, board) {
+  const index = compareBoards.indexOf(board);
+  tag.hidden = index === -1 || !choosingComparison;
+  tag.textContent = index === 0 ? "A" : "B";
+  tag.setAttribute("aria-label", index === 0 ? "左侧对比画板" : "右侧对比画板");
 }
 
-function assignCompareBoard(index) {
-  if (!selectedBoard || selectedBoard.doc.sourceUnverified) return;
-  if (selectedBoard === compareBoards[1 - index]) {
-    notice("请选择另一张画板");
-    return;
+function currentCompareCandidate() {
+  return selectedBoard && !selectedBoard.doc.sourceUnverified && !compareBoards.includes(selectedBoard) ? selectedBoard : null;
+}
+
+function renderCompareControls() {
+  const open = comparison.open;
+  const ready = compareBoards.every(Boolean);
+  const candidate = currentCompareCandidate();
+  const reserved = compareBoards.some(Boolean);
+  byId("board-bar").hidden = open;
+  byId("compare-tray").hidden = !choosingComparison || open;
+  const trigger = byId("open-compare");
+  trigger.disabled = !candidate && !reserved && !choosingComparison;
+  trigger.setAttribute("aria-expanded", String(choosingComparison && !open));
+  for (const [index, label] of ["a", "b"].entries()) {
+    const board = compareBoards[index];
+    const value = byId("compare-pick-" + label);
+    value.textContent = board?.name || "待选画板";
+    value.title = board ? `${board.name} · ${board.doc.name}` : "";
+    value.parentElement.toggleAttribute("data-empty", !board);
+    byId("remove-compare-" + label).hidden = !board;
   }
-  compareBoards[index] = selectedBoard;
-  notice("");
-  comparison.update(compareBoards);
+  const action = byId("start-compare");
+  action.disabled = !ready && !candidate;
+  action.textContent = ready ? "开始对比" : reserved ? "与当前画板对比" : "加入当前画板";
+  const hint = byId("compare-hint");
+  const message = ready ? "移除一张即可更换。" : reserved ?
+    (candidate ? `当前选中 ${candidate.name}` : "从画布或列表选择另一张画板。") : "选择一张画板开始对比。";
+  if (hint.textContent !== message) hint.textContent = message;
+  for (const button of listWindow.querySelectorAll(".is-board[data-row]")) {
+    const row = rows[Number(button.dataset.row)];
+    if (row?.item) updateCompareTag(button.querySelector(".row-tag"), row.item);
+  }
+}
+
+function clearCompareSelection() {
+  choosingComparison = false;
+  compareBoards = [null, null];
   renderCompareControls();
   scheduleVisible();
+  const trigger = byId("open-compare");
+  (trigger.disabled ? searchInput : trigger).focus();
 }
 
 function openComparison() {
+  const index = compareBoards.indexOf(null);
+  if (index !== -1) {
+    const candidate = currentCompareCandidate();
+    if (!candidate) return;
+    compareBoards[index] = candidate;
+    renderCompareControls();
+  }
   if (comparison.open || !compareBoards.every(Boolean)) return;
+  library.closePanel(false);
+  choosingComparison = true;
   stage.classList.add("is-comparing");
   comparison.show(compareBoards);
   renderCompareControls();
@@ -541,7 +622,7 @@ function closeComparison(restoreFocus = true) {
   renderCompareControls();
   scheduleVisible();
   if (restoreFocus) {
-    const button = byId("open-compare");
+    const button = byId("start-compare");
     (button.disabled ? searchInput : button).focus();
   }
 }
@@ -720,6 +801,44 @@ function loadBoardPreview(board) {
   image.src = "/preview/" + key;
 }
 
+const boardLoadingLabels = {
+  waiting: "正在准备预览",
+  queued: "等待解码",
+  preparing: "正在解码画板",
+  ready: "正在加载画板",
+};
+
+function renderBoardLoader(loading) {
+  const board = loading?.board || null;
+  if (board !== loadingBoard) {
+    clearTimeout(boardLoaderTimer);
+    boardLoaderTimer = undefined;
+    boardLoader.hidden = true;
+    loadingBoard = board;
+    if (board) {
+      boardLoaderTimer = setTimeout(() => {
+        boardLoaderTimer = undefined;
+        scheduleFrame();
+      }, BOARD_LOADER_DELAY);
+    }
+  }
+  if (!loading || boardLoaderTimer !== undefined) return;
+  const { left, top, width, height, hasPreview, label, progress } = loading;
+  const offset = `translate(${Math.round(left)}px, ${Math.round(top)}px)`;
+  if (boardLoader.style.transform !== offset) boardLoader.style.transform = offset;
+  boardLoader.style.width = `${Math.round(width)}px`;
+  boardLoader.style.height = `${Math.round(height)}px`;
+  boardLoader.toggleAttribute("data-preview", hasPreview);
+  boardLoader.toggleAttribute("data-no-caption", width < 140 || height < 36);
+  const caption = byId("board-load-label");
+  if (caption.textContent !== label) caption.textContent = label;
+  const percent = byId("board-load-percent");
+  const value = progress === null ? "" : `${progress}%`;
+  percent.hidden = !value;
+  if (percent.textContent !== value) percent.textContent = value;
+  boardLoader.hidden = false;
+}
+
 function drawBoard(board, extent, scale, width, height) {
   const { bounds: b, doc } = board;
   const x = (b.x - extent.x) * scale, y = (b.y - extent.y) * scale;
@@ -755,8 +874,17 @@ function drawBoard(board, extent, scale, width, height) {
     context.fillText(label, left + 5, y - 9, Math.max(0, labelWidth - 10));
   }
   const status = doc.status;
-  if ((status.phase !== "ready" || board.failed || board.firstTileAt === null) &&
-      right - left >= 115 && bottom - top >= 38) {
+  const pending = status.phase !== "ready" || board.firstTileAt === null;
+  const visibleWidth = right - left, visibleHeight = bottom - top;
+  const loadingLabel = boardLoadingLabels[status.phase];
+  if (board === selectedBoard && !comparison.open && pending && loadingLabel &&
+      !board.failed && !doc.sourceUnverified && visibleWidth >= 1 && visibleHeight >= 1) {
+    const progress = status.phase === "preparing" && Number.isFinite(status.progress)
+      ? Math.floor(Math.min(1, Math.max(0, status.progress)) * 100) : null;
+    return { board, left, top, width: visibleWidth, height: visibleHeight,
+      hasPreview: Boolean(cached), label: loadingLabel, progress };
+  }
+  if ((pending || board.failed) && visibleWidth >= 115 && visibleHeight >= 38) {
     const label = board.failed ? "瓦片读取失败 · 可刷新" :
       status.phase === "ready" ? "正在加载画板" : phaseLabel(status);
     const labelWidth = Math.min(right - left - 10, context.measureText(label).width + 12);
@@ -781,8 +909,16 @@ function renderOverlay() {
   context.font = "11px -apple-system, sans-serif";
   const scale = width / extent.width;
   const visible = findBoards(extent, OVERVIEW_BUDGET + 1);
-  if (visible.length > OVERVIEW_BUDGET && overview) drawOverview(extent, scale);
-  else for (const board of visible) drawBoard(board, extent, scale, width, height);
+  let loading = null;
+  if (visible.length > OVERVIEW_BUDGET && overview) {
+    drawOverview(extent, scale);
+  } else {
+    for (const board of visible) {
+      const boardLoading = drawBoard(board, extent, scale, width, height);
+      if (boardLoading) loading = boardLoading;
+    }
+  }
+  renderBoardLoader(loading);
   const percent = Math.round(scale * 100 / UNIT);
   const label = percent > 0 ? percent + "%" : "<1%";
   if (byId("zoom-number").textContent !== label) byId("zoom-number").textContent = label;
@@ -1388,9 +1524,14 @@ document.addEventListener("keydown", event => {
   if (startup.isConnected) return;
   option = event.altKey;
   updateCursor();
-  if (picker.open || event.target.closest?.("input, textarea, select, [contenteditable]")) return;
+  if (picker.open) return;
   const key = event.key.toLowerCase();
   const command = event.metaKey || event.ctrlKey;
+  if (key === "escape" && !command && !event.altKey) {
+    if (library.panelTrigger) { event.preventDefault(); library.closePanel(); return; }
+    if (!comparison.open && choosingComparison) { event.preventDefault(); clearCompareSelection(); return; }
+  }
+  if (event.target.closest?.("input, textarea, select, [contenteditable]")) return;
   if (comparison.open && !event.altKey) {
     if (key === "escape") { event.preventDefault(); closeComparison(); }
     else if (command && key === "0") { event.preventDefault(); comparison.fit(); }
@@ -1487,9 +1628,23 @@ document.addEventListener("pointerdown", event => {
   const changes = byId("project-changes");
   if (changes.open && !changes.contains(event.target)) changes.open = false;
 });
-byId("assign-a").addEventListener("click", () => assignCompareBoard(0));
-byId("assign-b").addEventListener("click", () => assignCompareBoard(1));
-byId("open-compare").addEventListener("click", openComparison);
+byId("open-compare").addEventListener("click", () => {
+  if (choosingComparison) return clearCompareSelection();
+  library.closePanel(false);
+  if (!compareBoards.some(Boolean)) compareBoards = [currentCompareCandidate(), null];
+  choosingComparison = true;
+  renderCompareControls();
+});
+byId("clear-compare").addEventListener("click", clearCompareSelection);
+for (const [index, label] of ["a", "b"].entries()) {
+  byId("remove-compare-" + label).addEventListener("click", () => {
+    compareBoards[index] = null;
+    renderCompareControls();
+    const action = byId("start-compare");
+    (action.disabled ? searchInput : action).focus();
+  });
+}
+byId("start-compare").addEventListener("click", openComparison);
 byId("close-compare").addEventListener("click", () => closeComparison());
 byId("fit-compare").addEventListener("click", () => comparison.fit());
 byId("actual-compare").addEventListener("click", () => comparison.actualSize());

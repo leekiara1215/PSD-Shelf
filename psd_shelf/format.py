@@ -77,6 +77,7 @@ class Artboard:
     top: int
     right: int
     bottom: int
+    layer_id: int = None
 
     @property
     def width(self):
@@ -234,6 +235,7 @@ def read_layers(reader, version):
         name = extra.read(length).decode("mac_roman", errors="replace")
         extra.skip((-(length + 1)) % 4)
         rectangle = None
+        layer_id = None
         malformed = False
         for key, data, size in tags(extra, version, padding=1):
             if key == b"luni" and size <= MAX_METADATA_BLOCK:
@@ -241,13 +243,15 @@ def read_layers(reader, version):
                     name = data.text() or name
                 except FormatError:
                     pass
+            if key == b"lyid" and size == 4:
+                layer_id = data.number("I") or None
             if key in ARTBOARD_TAGS and rectangle is None:
                 try:
                     rectangle = read_rectangle(data)
                 except FormatError:
                     malformed = True
         if rectangle:
-            boards.append(Artboard(name or "未命名画板", *rectangle))
+            boards.append(Artboard(name or "未命名画板", *rectangle, layer_id))
         elif malformed:
             failed += 1
         reader.seek(extra.end)

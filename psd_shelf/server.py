@@ -22,11 +22,13 @@ from dataclasses import dataclass, field
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
-from contextlib import nullcontext
+from urllib.parse import parse_qs, quote, urlsplit
+from contextlib import contextmanager, nullcontext
 
 from .cache import CacheStore, decode_document, encode_document
+from .export import EXPORT_KINDS, MAX_BOARDS, ReferenceExports
 from .format import FormatError, parse_document
+from .library import CollectionStore
 from .render import make_tile, peak_rss
 
 STATIC = Path(__file__).resolve().with_name("static")
@@ -109,8 +111,10 @@ def source_revision(source, info):
 
 
 class Shelf:
-    def __init__(self, cache_dir, cache_gib):
+    def __init__(self, cache_dir, cache_gib, library_data=None):
         self.store = CacheStore(cache_dir)
+        self.collections = CollectionStore(library_data or cache_dir)
+        self.exports = ReferenceExports(cache_dir)
         self.wheel_zoom = self.store.setting("wheel_zoom") == "on"
         self.max_disk = int(cache_gib * 1024 ** 3)
         self.catalog = Catalog()
@@ -351,6 +355,80 @@ class Shelf:
                 raise FormatError("请选择文件夹")
         return self.store.set_folder_pin(folder, pinned)
 
+    def project_catalog(self, project):
+        with self.lock:
+            catalog = self.catalog
+            if not project or project != catalog.folder:
+                raise FormatError("项目已切换，请重新操作")
+        return catalog
+
+    @staticmethod
+    def board_target(catalog, key):
+        if (not isinstance(key, list) or len(key) != 2 or not isinstance(key[0], str)
+                or type(key[1]) is not int):
+            raise FormatError("无效的画板")
+        entry = catalog.entries.get(key[0])
+        if not entry or not entry.doc or entry.source_unverified or not 0 <= key[1] < len(entry.doc.artboards):
+            raise FormatError("画板已变化或暂不可读取，请重新选择")
+        return entry, key[1]
+
+    def collection_listing(self, project, catalog=None):
+        catalog = catalog or self.project_catalog(project)
+        return self.collections.list(project, {entry.name: entry for entry in catalog.entries.values()})
+
+    def change_collection(self, data):
+        action = data.get("action")
+        if action not in ("create", "rename", "delete", "add", "remove", "relink"):
+            raise FormatError("无效的集合操作")
+        catalog = self.project_catalog(data.get("project"))
+        project = catalog.folder
+        collection, item_id = data.get("collection", 0), data.get("item")
+        if type(collection) is not int or (action in ("remove", "relink") and type(item_id) is not int):
+            raise FormatError("无效的集合或画板记录")
+        target = self.board_target(catalog, data.get("board")) if action in ("add", "relink") else None
+        documents = {entry.name: entry for entry in catalog.entries.values()}
+        selected = self.collections.change(project, action, collection, data.get("name"), item_id, target, documents)
+        return {"selected": 0 if collection == 0 and action != "create" else selected,
+                "groups": self.collection_listing(project, catalog)}
+
+    def create_export(self, data):
+        kind, keys = data.get("kind"), data.get("boards")
+        if (not isinstance(kind, str) or kind not in EXPORT_KINDS or not isinstance(keys, list)
+                or not 1 <= len(keys) <= (1 if kind == "png" else MAX_BOARDS)):
+            raise FormatError(f"单张 PNG 请选择一张画板，每批最多支持 {MAX_BOARDS} 张")
+        project = data.get("project")
+        catalog = self.project_catalog(project)
+        boards, seen = [], set()
+        for key in keys:
+            entry, index = self.board_target(catalog, key)
+            identifier = entry.identifier, index
+            if identifier in seen:
+                continue
+            seen.add(identifier)
+            boards.append((entry, index))
+
+        def verify(entry):
+            current = self.project_catalog(project)
+            if current.entries.get(entry.identifier) is not entry:
+                raise FormatError("画板版本已更新，请重新选择后导出")
+            info = entry.doc.path.lstat()
+            if not stat.S_ISREG(info.st_mode) or source_revision(entry.doc.path, info) != entry.identifier:
+                raise FormatError(f"{entry.name} 已变化，请先刷新项目")
+
+        for entry, _ in boards:
+            verify(entry)
+        return self.exports.create(self, kind, boards, verify)
+
+    @contextmanager
+    def pin_reference(self, entry):
+        with self.lock:
+            self.in_use[entry.identifier] += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.in_use[entry.identifier] -= 1
+
     def statuses(self, wanted=None):
         with self.lock:
             entries = self.catalog.entries
@@ -376,7 +454,7 @@ class Shelf:
             self.wanted = frozenset(keep) | ({target} if target else set())
             for key in previous - self.wanted:
                 entry = self.catalog.entries.get(key)
-                if entry and entry.phase == "queued":
+                if entry and entry.phase == "queued" and not self.in_use[key]:
                     entry.phase = "waiting"
             statuses = {}
             for key in identifiers:
@@ -621,6 +699,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/projects":
             shelf = self.server.shelf
             self.json({"pinned": shelf.store.pinned_folders(), "recent": shelf.folder_history()})
+        elif path == "/api/collections":
+            try:
+                project = parse_qs(target.query).get("project", [""])[0]
+                self.json(self.server.shelf.collection_listing(project))
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self.json({"error": str(exc)}, 422)
         elif path == "/api/scan":
             key = parse_qs(target.query).get("id", [""])[0]
             job = self.server.shelf.scan_progress(key)
@@ -634,10 +718,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_scan_video()
         elif path.startswith(("/tile/", "/thumbnail/", "/preview/")):
             self.media(path.split("/")[1:])
+        elif path.startswith("/download/"):
+            self.download(path.removeprefix("/download/"))
         else:
             assets = {
                 "/": "index.html", "/app.js": "app.js", "/style.css": "style.css",
-                "/compare.js": "compare.js",
+                "/compare.js": "compare.js", "/library.js": "library.js",
                 "/startup.html": "startup.html",
                 "/vendor/openseadragon.min.js": "vendor/openseadragon.min.js",
                 "/assets/maomao-wait.png": "assets/maomao-wait.png",
@@ -647,6 +733,26 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes(static.read_bytes(), mimetypes.guess_type(static)[0] or "application/octet-stream")
             else:
                 self.json({"error": "找不到资源"}, 404)
+
+    def download(self, key):
+        result = self.server.shelf.exports.open(key)
+        if not result:
+            self.json({"error": "导出已过期，请重新生成"}, 404)
+            return
+        stream, name, mime = result
+        with stream:
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(name)}")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.end_headers()
+            try:
+                shutil.copyfileobj(stream, self.wfile)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                pass
 
     def do_HEAD(self):
         if urlsplit(self.path).path != "/assets/maomao-wait.mp4":
@@ -798,6 +904,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(folder, str) or not Path(folder).is_absolute() or not isinstance(pinned, bool):
                     raise FormatError("无效的项目置顶请求")
                 self.json({"pinned": shelf.set_folder_pin(folder, pinned)})
+            elif self.path == "/api/collections":
+                self.json(shelf.change_collection(data))
+            elif self.path == "/api/export":
+                self.json(shelf.create_export(data))
             elif self.path == "/api/source":
                 key = data.get("id")
                 entry = shelf.entry(key) if isinstance(key, str) else None
@@ -824,6 +934,7 @@ def main():
     parser.add_argument("--cache-gib", type=float, default=16)
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--persistent-cache", type=Path)
+    parser.add_argument("--library-data", type=Path, help="directory for persistent favorites and collections")
     parser.add_argument("--open", action="store_true", help="open in the default browser")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--desktop", action="store_true", help=argparse.SUPPRESS)
@@ -838,7 +949,7 @@ def main():
         prefix="psd-shelf-", dir=args.cache_dir
     )
     with cache as temporary:
-        shelf = Shelf(temporary, args.cache_gib)
+        shelf = Shelf(temporary, args.cache_gib, args.library_data)
         with ShelfHTTPServer(("127.0.0.1", args.port), Handler) as server:
             try:
                 server.shelf = shelf
