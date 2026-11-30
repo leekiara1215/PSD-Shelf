@@ -7,7 +7,7 @@
 从 [GitHub Releases](https://github.com/leekiara1215/PSD-Shelf/releases) 选择对应平台的安装包。
 
 - **macOS Apple 芯片**。下载 `macos-arm64-adhoc.zip`，解压后将 **PSD Shelf.app** 拖入「应用程序」。需要 macOS 14 或更新版本。测试包采用本地临时签名，尚未通过 Apple 公证。首次启动若被 Gatekeeper 拦截，参见 [Apple 的应用打开说明](https://support.apple.com/zh-cn/102445)。
-- **Windows x86_64**。运行 `windows-x86_64-setup.exe`，安装后从「开始」菜单打开 PSD Shelf。需要 64 位 Windows 10 或 Windows 11，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download-section)。
+- **Windows x86_64**。运行 `windows-x86_64-setup.exe`，安装后从「开始」菜单打开 PSD Shelf。需要 64 位 Windows 10 或 Windows 11。安装器会检测 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download-section)。已安装时直接继续，缺少时联网从微软下载安装。
 
 两种安装包都内置 Python。启动后使用「选取文件夹」浏览 PSD 或 PSB。
 

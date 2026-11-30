@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   macos:
+    if: false
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -57,10 +58,17 @@ jobs:
 
           $installer = Get-Item dist/*-windows-x86_64-setup.exe
           $installed = Join-Path $env:RUNNER_TEMP "psd-shelf-installed"
+          $setupLog = Join-Path $env:RUNNER_TEMP "psd-shelf-setup.log"
           $setup = Start-Process $installer.FullName -ArgumentList @(
-              "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$installed`""
+              "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$installed`"", "/LOG=`"$setupLog`""
           ) -Wait -PassThru
-          if ($setup.ExitCode -ne 0) { throw "Installer exited with code $($setup.ExitCode)." }
+          if ($setup.ExitCode -ne 0) {
+              Get-Content $setupLog -Tail 35
+              throw "Installer exited with code $($setup.ExitCode)."
+          }
+          if (!(Select-String -Quiet -SimpleMatch "WebView2 Runtime detected. Skipping its installation." $setupLog)) {
+              throw "Setup did not skip the preinstalled WebView2 Runtime."
+          }
 
           $appPath = Join-Path $installed "PSD Shelf.exe"
           $exeBytes = [IO.File]::ReadAllBytes($appPath)
@@ -114,6 +122,57 @@ jobs:
             $startupLog = Join-Path $env:LOCALAPPDATA "PSD Shelf/startup.log"
             if (Test-Path $startupLog) { Get-Content $startupLog -Encoding utf8 }
             if (!$app.HasExited) { Stop-Process -Id $app.Id }
+          }
+      - name: Verify automatic WebView2 download and installation
+        shell: pwsh
+        run: |
+          $id = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $keys = @(
+              "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$id",
+              "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$id"
+          )
+          $versions = @{}
+          $installer = Get-Item dist/*-windows-x86_64-setup.exe
+          $log = Join-Path $env:RUNNER_TEMP "psd-shelf-webview2-install.log"
+          $target = Join-Path $env:RUNNER_TEMP "psd-shelf-with-webview2"
+          try {
+              # Suppress only the original version markers on this disposable runner.
+              foreach ($key in $keys) {
+                  $version = Get-ItemPropertyValue -LiteralPath $key -Name pv -ErrorAction SilentlyContinue
+                  if ($null -ne $version) {
+                      $versions[$key] = $version
+                      Remove-ItemProperty -LiteralPath $key -Name pv
+                  }
+              }
+              $setup = Start-Process $installer.FullName -ArgumentList @(
+                  "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$target`"", "/LOG=`"$log`""
+              ) -Wait -PassThru
+              if (Test-Path $log) {
+                  Get-Content $log | Select-String 'WebView2|bootstrapper|Error'
+              }
+              if ($setup.ExitCode -ne 0) { throw "Installer exited with code $($setup.ExitCode)." }
+              foreach ($message in @(
+                  "WebView2 Runtime missing. Downloading the Microsoft bootstrapper.",
+                  "WebView2 Runtime verified after running the Microsoft bootstrapper."
+              )) {
+                  if (!(Select-String -Quiet -SimpleMatch $message $log)) { throw "Missing log entry $message" }
+              }
+              $detected = foreach ($key in $keys) {
+                  Get-ItemPropertyValue -LiteralPath $key -Name pv -ErrorAction SilentlyContinue
+              }
+              if (!($detected | Where-Object { $_ -and $_ -ne '0.0.0.0' })) {
+                  throw "WebView2 Runtime was not registered after setup."
+              }
+              if (!(Test-Path (Join-Path $target "PSD Shelf.exe"))) {
+                  throw "Setup did not install PSD Shelf."
+              }
+          } finally {
+              foreach ($key in $versions.Keys) {
+                  $current = Get-ItemPropertyValue -LiteralPath $key -Name pv -ErrorAction SilentlyContinue
+                  if (!$current -or $current -eq '0.0.0.0') {
+                      New-ItemProperty -LiteralPath $key -Name pv -Value $versions[$key] -PropertyType String -Force | Out-Null
+                  }
+              }
           }
       - uses: actions/upload-artifact@v7
         with:

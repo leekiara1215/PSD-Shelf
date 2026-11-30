@@ -54,7 +54,7 @@ try {
     $filename = "PSD-Shelf-$version-windows-x86_64-setup.exe"
     $installer = Join-Path $build $filename
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant()
-    Set-Content -LiteralPath "$installer.sha256" -Encoding ascii -Value "$hash  $filename"
+    [IO.File]::WriteAllText("$installer.sha256", "$hash  $filename`n", [Text.Encoding]::ASCII)
     Move-Item -LiteralPath $installer, "$installer.sha256" -Destination $dist -Force
     Write-Output (Join-Path $dist $filename)
 } finally {
