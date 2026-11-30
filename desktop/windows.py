@@ -1,6 +1,7 @@
 """Windows desktop window for the bundled loopback preview service."""
 
 import ctypes
+import logging
 import os
 import secrets
 import threading
@@ -28,10 +29,9 @@ class DesktopActions:
         return paths[0] if paths else None
 
 
-def main():
+def main(storage):
     import webview
 
-    storage = Path(os.environ["LOCALAPPDATA"]) / "PSD Shelf"
     shelf = Shelf(storage / "Cache", 16, storage / "Library")
     try:
         shelf.restore()
@@ -57,8 +57,12 @@ def main():
 
 
 if __name__ == "__main__" and not run_zip_worker():
+    storage = Path(os.environ["LOCALAPPDATA"]) / "PSD Shelf"
     try:
-        main()
+        storage.mkdir(parents=True, exist_ok=True)
+        logging.basicConfig(filename=storage / "startup.log", filemode="w", encoding="utf-8")
+        main(storage)
     except Exception as exc:
+        logging.exception("PSD Shelf could not start")
         ctypes.windll.user32.MessageBoxW(None, str(exc), "PSD Shelf", 0x10)
         raise

@@ -24,8 +24,8 @@ if (!(Test-Path -LiteralPath $InstallerCompiler)) {
     throw "Install Inno Setup 6.3 or later and pass -InstallerCompiler with the path to ISCC.exe."
 }
 
-$architecture = & $Python -c "import platform; print(platform.machine().lower())"
-if ($LASTEXITCODE -ne 0 -or $architecture -ne "amd64") {
+$platform = & $Python -c "import sysconfig; print(sysconfig.get_platform())"
+if ($LASTEXITCODE -ne 0 -or $platform -ne "win-amd64") {
     throw "Use an x86_64 Windows Python environment."
 }
 

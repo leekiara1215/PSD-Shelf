@@ -30,7 +30,7 @@ jobs:
           if-no-files-found: error
 
   windows:
-    runs-on: windows-2025
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -62,8 +62,14 @@ jobs:
           ) -Wait -PassThru
           if ($setup.ExitCode -ne 0) { throw "Installer exited with code $($setup.ExitCode)." }
 
+          $appPath = Join-Path $installed "PSD Shelf.exe"
+          $exeBytes = [IO.File]::ReadAllBytes($appPath)
+          $peOffset = [BitConverter]::ToInt32($exeBytes, 0x3c)
+          if ([BitConverter]::ToUInt16($exeBytes, $peOffset + 4) -ne 0x8664) {
+              throw "The installed executable is not x86_64."
+          }
           $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
-          $app = Start-Process (Join-Path $installed "PSD Shelf.exe") -PassThru
+          $app = Start-Process $appPath -PassThru
           try {
             @'
           import os
@@ -105,6 +111,8 @@ jobs:
           '@ | & $python -
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
+            $startupLog = Join-Path $env:LOCALAPPDATA "PSD Shelf/startup.log"
+            if (Test-Path $startupLog) { Get-Content $startupLog -Encoding utf8 }
             if (!$app.HasExited) { Stop-Process -Id $app.Id }
           }
       - uses: actions/upload-artifact@v7
