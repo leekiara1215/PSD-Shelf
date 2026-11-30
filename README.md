@@ -4,9 +4,12 @@
 
 ## 下载桌面测试版
 
-从 [GitHub Releases](https://github.com/leekiara1215/PSD-Shelf/releases) 下载 Apple 芯片 Mac 的 DMG。打开磁盘映像，将 **PSD Shelf.app** 拖到「应用程序」。启动后使用「选取文件夹」或 `⌘O`。
+从 [GitHub Releases](https://github.com/leekiara1215/PSD-Shelf/releases) 选择对应平台的安装包。
 
-测试包面向 macOS 14 及以上，内置 Python 运行环境。此版本使用本地临时签名，尚未通过 Apple 公证。通过浏览器下载后，Gatekeeper 可能拦截首次启动，详见 [Apple 的应用打开说明](https://support.apple.com/zh-cn/102445)。
+- **macOS Apple 芯片**。下载 `macos-arm64-adhoc.zip`，解压后将 **PSD Shelf.app** 拖入「应用程序」。需要 macOS 14 或更新版本。测试包采用本地临时签名，尚未通过 Apple 公证。首次启动若被 Gatekeeper 拦截，参见 [Apple 的应用打开说明](https://support.apple.com/zh-cn/102445)。
+- **Windows x86_64**。运行 `windows-x86_64-setup.exe`，安装后从「开始」菜单打开 PSD Shelf。需要 64 位 Windows 10 或 Windows 11，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download-section)。
+
+两种安装包都内置 Python。启动后使用「选取文件夹」浏览 PSD 或 PSB。
 
 ## 运行网页原型
 
@@ -20,7 +23,11 @@ python3 -m venv .venv
 
 服务只监听 [127.0.0.1:8765](http://127.0.0.1:8765/)。可在应用内使用「选取文件夹」，也可以输入路径后按回车切换目录。「打开路径」会在系统文件管理器中打开路径栏显示的文件夹。路径栏的下拉列表可切换到以前访问过且仍然存在的目录。桌面版会跨重启保存历史，网页原型可用 `--persistent-cache` 保留历史。命令行可接收一个起始文件夹。扫描会进入子文件夹，源文件以只读方式打开。运行时不需要 Photoshop 或网络连接。
 
-## 构建 macOS 安装包
+## 构建桌面安装包
+
+推送 `v*` 标签会触发 GitHub Actions 的 **Build desktop packages**，分别在 macOS 和 Windows 构建。也可手动运行工作流，从该次运行的 Artifacts 下载安装包及其 SHA-256 文件。
+
+### macOS Apple 芯片
 
 在装有 Xcode 命令行工具的 Apple 芯片 Mac 上，按上节创建虚拟环境，然后执行：
 
@@ -29,7 +36,19 @@ python3 -m venv .venv
 scripts/build_macos.sh
 ```
 
-生成的 DMG 和 SHA-256 校验文件在 `dist/`。AppKit 窗口内嵌 WKWebView，启动私有的本地预览服务，退出应用时会结束服务和解码进程。
+在 `dist/` 生成 `PSD-Shelf-<版本>-macos-arm64-adhoc.zip` 和同名 `.sha256`。ZIP 解压后直接得到 `PSD Shelf.app`。
+
+### Windows x86_64
+
+在装有 x86_64 Python 3.12 和 Inno Setup 6.3 或更新版本的 Windows 上运行：
+
+```powershell
+py -3.12 -m venv .venv
+.venv/Scripts/python.exe -m pip install -r requirements-build.txt
+./scripts/build_windows.ps1
+```
+
+在 `dist/` 生成 `PSD-Shelf-<版本>-windows-x86_64-setup.exe` 和同名 `.sha256`。若 Inno Setup 使用自定义安装位置，给脚本传入 `-InstallerCompiler` 和 `ISCC.exe` 的完整路径。
 
 ## 画布操作
 

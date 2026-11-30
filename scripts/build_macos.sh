@@ -15,7 +15,7 @@ stage="$build/staging"
 app="$stage/PSD Shelf.app"
 contents="$app/Contents"
 version="$(/usr/libexec/PlistBuddy -c 'Print :PSDReleaseVersion' desktop/Info.plist)"
-dmg="PSD-Shelf-$version-macos-arm64.dmg"
+archive="PSD-Shelf-$version-macos-arm64-adhoc.zip"
 
 rm -rf "$stage"
 mkdir -p "$build" "$dist" "$contents"/{MacOS,Resources,Helpers}
@@ -64,8 +64,8 @@ PY
 
 codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"
-ln -sfn /Applications "$stage/Applications"
-hdiutil create -ov -volname "PSD Shelf $version" -srcfolder "$stage" -fs HFS+ \
-    -format UDZO "$dist/$dmg"
-(cd "$dist" && shasum -a 256 "$dmg" > "$dmg.sha256")
-echo "$dist/$dmg"
+ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/$archive"
+unzip -tq "$stage/$archive"
+(cd "$stage" && shasum -a 256 "$archive" > "$archive.sha256")
+mv "$stage/$archive" "$stage/$archive.sha256" "$dist/"
+echo "$dist/$archive"

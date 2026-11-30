@@ -1347,6 +1347,13 @@ function openPicker() {
     desktop.postMessage(null);
     return;
   }
+  const windows = window.pywebview?.api;
+  if (windows?.choose_folder) {
+    windows.choose_folder(folder).then(path => {
+      if (path) scan(path);
+    }).catch(error => notice(error.message));
+    return;
+  }
   pickerDirectory = null;
   byId("picker-path").textContent = "";
   byId("picker-list").replaceChildren();

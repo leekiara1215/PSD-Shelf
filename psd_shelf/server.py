@@ -65,7 +65,7 @@ class Entry:
             return self.result
         if self.phase == "preparing":
             try:
-                return json.loads(self.status_path.read_text())
+                return json.loads(self.status_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 pass
         return {"phase": self.phase, "message": self.error}
@@ -859,9 +859,12 @@ class Handler(BaseHTTPRequestHandler):
                     directory = Path(data["folder"]).expanduser().absolute()
                     if not os.path.isdir(directory):
                         raise FormatError("文件夹不存在或无法访问")
-                    command = ["/usr/bin/open", "-b", "com.apple.finder"] if sys.platform == "darwin" else ["xdg-open"]
-                    if subprocess.run([*command, str(directory)], capture_output=True).returncode:
-                        raise FormatError("系统文件管理器未能打开文件夹")
+                    if os.name == "nt":
+                        os.startfile(directory)
+                    else:
+                        command = ["/usr/bin/open", "-b", "com.apple.finder"] if sys.platform == "darwin" else ["xdg-open"]
+                        if subprocess.run([*command, str(directory)], capture_output=True).returncode:
+                            raise FormatError("系统文件管理器未能打开文件夹")
                     self.json({})
                 else:
                     self.json(shelf.select(data["folder"]))

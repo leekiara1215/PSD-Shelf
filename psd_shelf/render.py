@@ -3,7 +3,6 @@
 import io
 import json
 import os
-import resource
 import struct
 import sys
 import time
@@ -14,6 +13,11 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageCms
 
+if os.name == "nt":
+    import psutil
+else:
+    import resource
+
 from .format import FormatError, parse_document
 
 TILE_SIZE = 256
@@ -21,6 +25,8 @@ CHUNK_SIZE = 2 * 1024 * 1024
 
 
 def peak_rss():
+    if os.name == "nt":
+        return psutil.Process().memory_info().peak_wset
     value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return value if sys.platform == "darwin" else value * 1024
 
@@ -48,8 +54,16 @@ def rle_offsets(path, size, mtime_ns, start, rows, kept_rows, version):
 
 def save_json(path, data):
     temporary = path.with_name(path.name + ".writing")
-    temporary.write_text(json.dumps(data, ensure_ascii=False))
-    temporary.replace(path)
+    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    # On Windows a polling request can briefly hold the previous status file open.
+    for attempt in range(5):
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 4:
+                raise
+            time.sleep(0.02)
 
 
 def prepare_zip(source_path, output_path, status_path, expected=None):
@@ -101,14 +115,18 @@ def prepare_zip(source_path, output_path, status_path, expected=None):
         save_json(status_path, {"phase": "error", "message": f"合成预览生成失败 · {exc}"})
 
 
-def read_exact_at(fd, offset, length):
-    data = os.pread(fd, length, int(offset))
+def read_exact_at(source, offset, length):
+    if os.name == "nt":
+        source.seek(int(offset))
+        data = source.read(length)
+    else:
+        data = os.pread(source.fileno(), length, int(offset))
     if len(data) != length:
         raise FormatError("合成像素数据不完整")
     return data
 
 
-def read_samples(fd, doc, row, columns, offsets):
+def read_samples(source, doc, row, columns, offsets):
     sample_bytes = doc.depth // 8
     dtype = {8: np.uint8, 16: ">u2", 32: ">f4"}[doc.depth]
     full_row = doc.compression in (1, 3)
@@ -118,12 +136,12 @@ def read_samples(fd, doc, row, columns, offsets):
         length = int(offsets[row + 1] - offsets[row])
         if not 0 < length <= max(doc.row_bytes * 2, 65535):
             raise FormatError("RLE 行长度无效")
-        compressed = read_exact_at(fd, offsets[row], length)
+        compressed = read_exact_at(source, offsets[row], length)
         data = Image.frombytes("L", (doc.row_bytes, 1), compressed, "packbits", "L").tobytes()
     else:
         pixel_start = doc.data_offset if doc.compression == 0 else 0
         offset = pixel_start + row * doc.row_bytes + first * sample_bytes
-        data = read_exact_at(fd, offset, (last - first + 1) * sample_bytes)
+        data = read_exact_at(source, offset, (last - first + 1) * sample_bytes)
     if doc.compression == 3:
         if doc.depth == 32:
             restored = np.cumsum(np.frombuffer(data, np.uint8), dtype=np.uint8)
@@ -170,12 +188,12 @@ def make_tile(doc, board, level, tx, ty, spool=None):
         bands = np.empty((valid_y.size, valid_x.size, doc.preview_channels), dtype=np.uint8)
         with doc.path.open("rb") as original:
             doc.check_source(original)
-            icc = read_exact_at(original.fileno(), *doc.icc) if doc.icc and doc.depth != 32 else None
+            icc = read_exact_at(original, *doc.icc) if doc.icc and doc.depth != 32 else None
             if spool:
                 with spool.open("rb") as prepared:
-                    read_bands(prepared.fileno(), doc, bands, columns, ys[valid_y], offsets)
+                    read_bands(prepared, doc, bands, columns, ys[valid_y], offsets)
             else:
-                read_bands(original.fileno(), doc, bands, columns, ys[valid_y], offsets)
+                read_bands(original, doc, bands, columns, ys[valid_y], offsets)
         colors, alpha = preview_colors(doc, bands, icc)
         pixels[np.ix_(valid_y, valid_x, np.arange(3))] = colors
         pixels[np.ix_(valid_y, valid_x, [3])] = alpha
@@ -184,11 +202,11 @@ def make_tile(doc, board, level, tx, ty, spool=None):
     return result.getvalue()
 
 
-def read_bands(fd, doc, bands, columns, rows, offsets):
+def read_bands(source, doc, bands, columns, rows, offsets):
     for channel in range(doc.preview_channels):
         base = channel * doc.height
         for index, row in enumerate(rows):
-            bands[index, :, channel] = read_samples(fd, doc, base + int(row), columns, offsets)
+            bands[index, :, channel] = read_samples(source, doc, base + int(row), columns, offsets)
 
 
 def preview_colors(doc, bands, icc):
