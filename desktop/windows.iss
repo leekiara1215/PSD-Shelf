@@ -33,7 +33,7 @@ const
   WebView2Bootstrapper = 'MicrosoftEdgeWebview2Setup.exe';
   WebView2DownloadUrl = 'https://go.microsoft.com/fwlink/p/?LinkId=2124703';
 
-function HasWebView2Version(RootKey: Integer): Boolean;
+function HasWebView2Version(RootKey: HKEY): Boolean;
 var
   Version: String;
   PackedVersion: Int64;
@@ -71,8 +71,8 @@ begin
     try
       DownloadPage.Download;
     except
-      Result := 'Could not download WebView2 Runtime. Check your internet connection and try again.' +
-        #13#10 + GetExceptionMessage;
+      Result := 'Could not download WebView2 Runtime. Check your internet connection and try again.' + #13#10 +
+        GetExceptionMessage;
       Exit;
     end;
   finally
