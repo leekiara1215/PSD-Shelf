@@ -33,18 +33,16 @@ const
   WebView2Bootstrapper = 'MicrosoftEdgeWebview2Setup.exe';
   WebView2DownloadUrl = 'https://go.microsoft.com/fwlink/p/?LinkId=2124703';
 
-function HasWebView2Version(RootKey: HKEY): Boolean;
+function HasWebView2Runtime: Boolean;
 var
   Version: String;
   PackedVersion: Int64;
 begin
-  Result := RegQueryStringValue(RootKey, WebView2ClientKey, 'pv', Version) and
+  Result := RegQueryStringValue(HKLM32, WebView2ClientKey, 'pv', Version) and
     StrToVersion(Version, PackedVersion) and (PackedVersion > 0);
-end;
-
-function HasWebView2Runtime: Boolean;
-begin
-  Result := HasWebView2Version(HKLM32) or HasWebView2Version(HKCU);
+  if not Result then
+    Result := RegQueryStringValue(HKCU, WebView2ClientKey, 'pv', Version) and
+      StrToVersion(Version, PackedVersion) and (PackedVersion > 0);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
