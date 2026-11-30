@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import mimetypes
 import os
 import queue
 import re
@@ -32,6 +31,12 @@ from .library import CollectionStore
 from .render import make_tile, peak_rss
 
 STATIC = Path(__file__).resolve().with_name("static")
+STATIC_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".png": "image/png",
+}
 TILE_CACHE_LIMIT = 16 * 1024 * 1024
 MIB = 1024 ** 2
 
@@ -730,7 +735,7 @@ class Handler(BaseHTTPRequestHandler):
             }
             static = STATIC / assets[path] if path in assets else None
             if static and static.is_file():
-                self.send_bytes(static.read_bytes(), mimetypes.guess_type(static)[0] or "application/octet-stream")
+                self.send_bytes(static.read_bytes(), STATIC_TYPES[static.suffix])
             else:
                 self.json({"error": "找不到资源"}, 404)
 

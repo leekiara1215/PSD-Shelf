@@ -40,7 +40,9 @@ try {
     Invoke-Checked $Python @(
         "-m", "PyInstaller", "--noconfirm", "--onedir", "--windowed", "--name", "PSD Shelf",
         "--paths", $root, "--add-data", "${root}\psd_shelf\static:psd_shelf/static",
-        "--icon", "desktop\AppIcon.ico", "--distpath", "$build\bundle",
+        "--icon", "$root\desktop\AppIcon.ico", "--distpath", "$build\bundle",
+        "--copy-metadata", "numpy", "--copy-metadata", "Pillow", "--copy-metadata", "psutil",
+        "--recursive-copy-metadata", "pywebview",
         "--workpath", "$build\pyi", "--specpath", $build, "desktop\windows.py"
     )
 
