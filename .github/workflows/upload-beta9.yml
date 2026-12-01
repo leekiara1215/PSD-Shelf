@@ -1,0 +1,57 @@
+name: Verify and upload Beta 9 release assets
+
+on:
+  push:
+    branches: ['codex/package-validation-CRY8TK']
+    paths: ['.github/workflows/upload-beta9.yml']
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  upload:
+    runs-on: macos-15
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Retrieve and verify the artifacts from the Beta 9 tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_id=46565897815
+          expected_commit=1d3fb1a1ac30d85ff2af90a1a1fad7d0e22d5ac3
+          test "$(gh run view "$run_id" --json headSha --jq .headSha)" = "$expected_commit"
+          test "$(gh run view "$run_id" --json conclusion --jq .conclusion)" = success
+          test "$(gh release view v0.1.0-beta.9 --json isDraft --jq .isDraft)" = true
+          assets="$RUNNER_TEMP/beta9"
+          mkdir -p "$assets"
+          gh run download "$run_id" --name PSD-Shelf-macos-arm64 --dir "$assets" &
+          mac_download=$!
+          gh run download "$run_id" --name PSD-Shelf-windows-x86_64 --dir "$assets" &
+          win_download=$!
+          wait "$mac_download"
+          wait "$win_download"
+          cd "$assets"
+          mac=PSD-Shelf-0.1.0-beta.9-macos-arm64-adhoc.zip
+          win=PSD-Shelf-0.1.0-beta.9-windows-x86_64-setup.exe
+          shasum -a 256 -c "$mac.sha256" "$win.sha256"
+          unzip -tq "$mac"
+          ditto -x -k "$mac" "$RUNNER_TEMP/unpacked"
+          app="$RUNNER_TEMP/unpacked/PSD Shelf.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :PSDReleaseVersion' "$app/Contents/Info.plist")" = 0.1.0-beta.9
+          test "$(lipo -archs "$app/Contents/MacOS/PSD Shelf")" = arm64
+          codesign --verify --deep --strict "$app"
+          file "$win"
+          shasum -a 256 "$mac" "$mac.sha256" "$win" "$win.sha256"
+      - name: Upload both packages and checksums to the draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/beta9"
+          mac=PSD-Shelf-0.1.0-beta.9-macos-arm64-adhoc.zip
+          win=PSD-Shelf-0.1.0-beta.9-windows-x86_64-setup.exe
+          gh release upload v0.1.0-beta.9 "$mac" "$mac.sha256" "$win" "$win.sha256"
+          gh release view v0.1.0-beta.9 --json assets --jq '.assets[] | [.name,.digest,.state] | @tsv'
