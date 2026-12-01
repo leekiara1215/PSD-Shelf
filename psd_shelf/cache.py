@@ -1,13 +1,19 @@
 """Persistent metadata and encoded previews, keyed by a source-file revision."""
 
-import fcntl
+import errno
 import json
+import os
 import sqlite3
 import threading
 import time
 from contextlib import closing, contextmanager
 from dataclasses import asdict
 from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 from .format import Artboard, Document
 
@@ -34,12 +40,18 @@ class CacheStore:
     def __init__(self, directory):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.lock_file = (self.directory / "library.lock").open("a")
+        self.lock_file = (self.directory / "library.lock").open("a+b")
         try:
-            fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if os.name == "nt":
+                self.lock_file.seek(0)
+                msvcrt.locking(self.lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
             self.lock_file.close()
-            raise OSError("图库缓存正在被另一个 PSD Shelf 进程使用") from None
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise OSError("图库缓存正在被另一个 PSD Shelf 进程使用") from None
+            raise
         self.composites = self.directory / "composites"
         self.composites.mkdir(exist_ok=True)
         for temporary in self.composites.glob("*.writing"):

@@ -1,0 +1,128 @@
+name: Build desktop packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Build Apple silicon ZIP
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements-build.txt
+          scripts/build_macos.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PSD-Shelf-macos-arm64
+          path: dist/*-macos-arm64-adhoc.zip*
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build Windows x86_64 setup
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .venv/Scripts/python.exe -m pip install -r requirements-build.txt
+          .venv/Scripts/python.exe -m unittest discover -s tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/build_windows.ps1
+      - name: Verify installed app with a ZIP-compressed PSB
+        shell: pwsh
+        run: |
+          $python = ".venv/Scripts/python.exe"
+          & $python -m pip install playwright
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PSD_SHELF_SMOKE_PROJECT = Join-Path $env:RUNNER_TEMP "psd-shelf-fixture"
+          & $python scripts/make_fixture.py (Join-Path $env:PSD_SHELF_SMOKE_PROJECT "smoke.psb") --width 96 --height 80
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $installer = Get-Item dist/*-windows-x86_64-setup.exe
+          $installed = Join-Path $env:RUNNER_TEMP "psd-shelf-installed"
+          $setupLog = Join-Path $env:RUNNER_TEMP "psd-shelf-setup.log"
+          $setup = Start-Process $installer.FullName -ArgumentList @(
+              "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$installed`"", "/LOG=`"$setupLog`""
+          ) -Wait -PassThru
+          if ($setup.ExitCode -ne 0) {
+              Get-Content $setupLog -Tail 35
+              throw "Installer exited with code $($setup.ExitCode)."
+          }
+          if (!(Select-String -Quiet -SimpleMatch "WebView2 Runtime detected. Skipping its installation." $setupLog)) {
+              throw "Setup did not skip the preinstalled WebView2 Runtime."
+          }
+
+          $appPath = Join-Path $installed "PSD Shelf.exe"
+          $exeBytes = [IO.File]::ReadAllBytes($appPath)
+          $peOffset = [BitConverter]::ToInt32($exeBytes, 0x3c)
+          if ([BitConverter]::ToUInt16($exeBytes, $peOffset + 4) -ne 0x8664) {
+              throw "The installed executable is not x86_64."
+          }
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
+          $app = Start-Process $appPath -PassThru
+          try {
+            @'
+          import os
+          import time
+          from urllib.error import URLError
+          from urllib.request import urlopen
+          from playwright.sync_api import sync_playwright
+
+          endpoint = "http://127.0.0.1:9222"
+          for attempt in range(60):
+              try:
+                  with urlopen(endpoint + "/json/version", timeout=1):
+                      break
+              except URLError:
+                  time.sleep(0.5)
+          else:
+              raise RuntimeError("The installed app did not start WebView2")
+
+          with sync_playwright() as playwright:
+              browser = playwright.chromium.connect_over_cdp(endpoint)
+              context = browser.contexts[0]
+              page = context.pages[0] if context.pages else context.wait_for_event("page")
+              page.locator("#startup-screen").wait_for(state="hidden")
+              page.wait_for_function("typeof scan === 'function'")
+              page.locator("#folder").fill(os.environ["PSD_SHELF_SMOKE_PROJECT"])
+              page.locator("#folder").press("Enter")
+              page.locator(".shelf-row.is-board").first.click(timeout=30000)
+              page.wait_for_function("selectedBoard?.firstTileAt != null", timeout=30000)
+
+              png_signature = page.evaluate("""async () => {
+                  const result = await api('/api/export', {
+                      project: folder, kind: 'png', boards: [boardKey(selectedBoard)]
+                  });
+                  const response = await fetch(result.url);
+                  return Array.from(new Uint8Array(await response.arrayBuffer()).slice(0, 8));
+              }""")
+              assert png_signature == [137, 80, 78, 71, 13, 10, 26, 10], png_signature
+              print("Installed WebView2 app rendered a PSB and exported PNG.")
+          '@ | & $python -
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            $startupLog = Join-Path $env:LOCALAPPDATA "PSD Shelf/startup.log"
+            if (Test-Path $startupLog) { Get-Content $startupLog -Encoding utf8 }
+            if (!$app.HasExited) { Stop-Process -Id $app.Id }
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PSD-Shelf-windows-x86_64
+          path: dist/*-windows-x86_64-setup.exe*
+          if-no-files-found: error

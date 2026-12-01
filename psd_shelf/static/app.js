@@ -14,6 +14,7 @@ const openFolderButton = byId("open-folder");
 const historyToggle = byId("folder-history-toggle");
 const historyList = byId("folder-history");
 const picker = byId("folder-picker");
+const photoshopDialog = byId("photoshop-dialog");
 const scopeForm = byId("scope-form");
 const scopeFolder = byId("scope-folder");
 const searchInput = byId("board-search");
@@ -538,8 +539,7 @@ function updateSelection() {
   metadata.hidden = !selectedBoard;
   library.renderActions();
   renderCompareControls();
-  byId("open-photoshop").hidden = !selectedBoard || selection.sourceUnverified ||
-    !window.webkit?.messageHandlers?.openInPhotoshop;
+  renderPhotoshopControls();
   for (const button of listWindow.querySelectorAll("[data-row]")) {
     const { doc, item } = rows[Number(button.dataset.row)];
     button.setAttribute("aria-pressed", String(item ? selectedBoard === item : doc === selection && !selectedBoard));
@@ -1164,6 +1164,36 @@ function scheduleFocusScan() {
   }, 650);
 }
 
+function canDropFolder() {
+  return !startup.isConnected && !picker.open && !photoshopDialog.open;
+}
+
+function setFolderDropActive(active) {
+  byId("folder-drop-overlay").hidden = !active || !canDropFolder();
+}
+
+function openDroppedFolder(path) {
+  setFolderDropActive(false);
+  if (!canDropFolder()) return;
+  if (path) scan(path);
+  else notice("请拖入一个文件夹。");
+}
+
+document.addEventListener("dragover", event => {
+  if (!window.pywebview?.api || !event.dataTransfer?.types.includes("Files")) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = canDropFolder() ? "copy" : "none";
+  setFolderDropActive(true);
+});
+document.addEventListener("dragleave", event => {
+  if (!event.relatedTarget) setFolderDropActive(false);
+});
+document.addEventListener("drop", event => {
+  if (!window.pywebview?.api || !event.dataTransfer?.types.includes("Files")) return;
+  event.preventDefault();
+  setFolderDropActive(false);
+});
+
 async function scan(path, { background = false, retry = 0 } = {}) {
   if (!path) return;
   if (scanning) {
@@ -1347,6 +1377,13 @@ function openPicker() {
     desktop.postMessage(null);
     return;
   }
+  const windows = window.pywebview?.api;
+  if (windows?.choose_folder) {
+    windows.choose_folder(folder).then(path => {
+      if (path) scan(path);
+    }).catch(error => notice(error.message));
+    return;
+  }
   pickerDirectory = null;
   byId("picker-path").textContent = "";
   byId("picker-list").replaceChildren();
@@ -1524,7 +1561,7 @@ document.addEventListener("keydown", event => {
   if (startup.isConnected) return;
   option = event.altKey;
   updateCursor();
-  if (picker.open) return;
+  if (picker.open || photoshopDialog.open) return;
   const key = event.key.toLowerCase();
   const command = event.metaKey || event.ctrlKey;
   if (key === "escape" && !command && !event.altKey) {
@@ -1648,14 +1685,69 @@ byId("start-compare").addEventListener("click", openComparison);
 byId("close-compare").addEventListener("click", () => closeComparison());
 byId("fit-compare").addEventListener("click", () => comparison.fit());
 byId("actual-compare").addEventListener("click", () => comparison.actualSize());
-byId("open-photoshop").addEventListener("click", async () => {
+function renderPhotoshopControls() {
+  const windows = Boolean(window.pywebview?.api?.open_in_photoshop);
+  const mac = Boolean(window.webkit?.messageHandlers?.openInPhotoshop);
+  const canOpen = (windows || mac) && selectedBoard && !selectedBoard.doc.sourceUnverified;
+  byId("open-photoshop").hidden = !canOpen;
+  byId("photoshop-settings").hidden = !windows;
+  byId("photoshop-actions").hidden = !canOpen && !windows;
+}
+
+async function updatePhotoshopSettings(load) {
+  const browse = byId("photoshop-browse");
+  const auto = byId("photoshop-auto");
+  browse.disabled = auto.disabled = true;
+  displayStatus("photoshop-error", "");
+  try {
+    const settings = await load();
+    if (!settings) return;
+    byId("photoshop-mode").textContent = settings.manual ? "手动指定" : "自动检测";
+    byId("photoshop-directory").textContent = settings.available ? settings.directory : settings.manual
+      ? `${settings.directory} · 找不到 Photoshop.exe`
+      : "未检测到 Photoshop。可以手动选择包含 Photoshop.exe 的文件夹。";
+    auto.textContent = settings.manual ? "恢复自动检测" : "重新检测";
+  } catch (error) {
+    displayStatus("photoshop-error", error.message);
+  } finally {
+    browse.disabled = auto.disabled = false;
+  }
+}
+
+function openPhotoshopSettings() {
+  const windows = window.pywebview?.api;
+  if (!windows?.photoshop_settings || photoshopDialog.open) return;
+  byId("photoshop-mode").textContent = "正在检测 Photoshop…";
+  byId("photoshop-directory").textContent = "";
+  photoshopDialog.showModal();
+  updatePhotoshopSettings(() => windows.photoshop_settings());
+}
+
+byId("photoshop-settings").addEventListener("click", openPhotoshopSettings);
+byId("photoshop-browse").addEventListener("click", () => {
+  updatePhotoshopSettings(() => window.pywebview.api.choose_photoshop_folder());
+});
+byId("photoshop-auto").addEventListener("click", () => {
+  updatePhotoshopSettings(() => window.pywebview.api.set_automatic_photoshop());
+});
+window.addEventListener("pywebviewready", renderPhotoshopControls);
+byId("open-photoshop").addEventListener("click", async event => {
   const board = selectedBoard;
   if (!board) return;
+  const button = event.currentTarget;
+  button.disabled = true;
   try {
-    const source = await api("/api/source", { id: board.doc.id });
-    window.webkit?.messageHandlers?.openInPhotoshop?.postMessage(source.path);
+    const windows = window.pywebview?.api;
+    if (windows?.open_in_photoshop) {
+      if (!await windows.open_in_photoshop(board.doc.id)) openPhotoshopSettings();
+    } else {
+      const source = await api("/api/source", { id: board.doc.id });
+      window.webkit?.messageHandlers?.openInPhotoshop?.postMessage(source.path);
+    }
   } catch (error) {
     notice(error.message);
+  } finally {
+    button.disabled = false;
   }
 });
 
