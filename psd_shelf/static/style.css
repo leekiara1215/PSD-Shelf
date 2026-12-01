@@ -174,7 +174,17 @@ button.change-row:hover { background: var(--hover); }
 .change-row span { min-width: 0; }
 .change-row small { flex-basis: 100%; color: var(--muted); }
 .change-more { margin: 5px; font-size: 11px; }
-.photoshop { margin-top: 8px; width: 100%; }
+.photoshop-actions { display: flex; gap: 6px; margin-top: 8px; }
+.photoshop { flex: 1; min-width: 0; }
+#photoshop-settings { white-space: nowrap; }
+.photoshop-preferences { display: grid; gap: 7px; padding: 3px 15px 16px; overflow-wrap: anywhere; }
+#photoshop-directory { color: var(--muted); }
+#photoshop-error { color: #8d2929; }
+.folder-drop-overlay {
+  position: fixed; inset: 9px; z-index: 12; display: grid; place-items: center; pointer-events: none;
+  border: 2px dashed var(--moss-outline); border-radius: 10px; background: #f8f7f3e8;
+  color: var(--selection-ink); text-align: center; font-size: 17px;
+}
 .metrics { border-top: 1px solid var(--line); }
 .metrics h2 { margin-bottom: 7px; }
 #details { line-height: 1.65; overflow-wrap: anywhere; }
@@ -405,12 +415,12 @@ fieldset.panel-stack { padding: 0; border: 0; margin: 0; }
 .compare-quality[data-quality="fallback"] { color: #754521; font-weight: 650; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-#folder-picker {
+:is(#folder-picker, #photoshop-dialog) {
   width: min(470px, calc(100% - 26px)); max-height: calc(100dvh - 30px); padding: 0;
   background: var(--sheet); color: var(--ink); border: 1px solid var(--line); border-radius: 10px;
   box-shadow: 0 18px 60px #49433630;
 }
-#folder-picker::backdrop { background: #39342b55; }
+:is(#folder-picker, #photoshop-dialog)::backdrop { background: #39342b55; }
 .picker-header, .picker-actions { display: flex; align-items: center; gap: 8px; padding: 13px 15px; }
 .picker-header { justify-content: space-between; }
 .picker-header h2 { font-size: 15px; }

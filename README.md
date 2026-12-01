@@ -9,7 +9,7 @@
 - **macOS Apple 芯片**。下载 `macos-arm64-adhoc.zip`，解压后将 **PSD Shelf.app** 拖入「应用程序」。需要 macOS 14 或更新版本。测试包采用本地临时签名，尚未通过 Apple 公证。首次启动若被 Gatekeeper 拦截，参见 [Apple 的应用打开说明](https://support.apple.com/zh-cn/102445)。
 - **Windows x86_64**。运行 `windows-x86_64-setup.exe`，安装后从「开始」菜单打开 PSD Shelf。需要 64 位 Windows 10 或 Windows 11。安装器会检测 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download-section)。已安装时直接继续，缺少时联网从微软下载安装。
 
-两种安装包都内置 Python。启动后使用「选取文件夹」浏览 PSD 或 PSB。
+两种安装包都内置 Python。启动后选取一个设计文件夹，或把文件夹直接拖进桌面窗口，即可浏览其中的 PSD 和 PSB。
 
 ## 运行网页原型
 
@@ -51,6 +51,8 @@ py -3.12 -m venv .venv
 在 `dist/` 生成 `PSD-Shelf-<版本>-windows-x86_64-setup.exe` 和同名 `.sha256`。若 Inno Setup 使用自定义安装位置，给脚本传入 `-InstallerCompiler` 和 `ISCC.exe` 的完整路径。
 
 ## 画布操作
+
+- 选中画板后，可从预览状态区在 Photoshop 中打开源 PSD 或 PSB。Windows 默认查找已注册的 Photoshop 和 Adobe 的常用安装目录。可在按钮旁的「设置」中选择包含 `Photoshop.exe` 的文件夹，或恢复自动检测。手动选择的目录优先使用。
 
 - 在路径下拉菜单置顶常用项目。侧栏可同时按画板名、子目录、尺寸、文件格式、修改时间和预览状态筛选，列表与画布同步。
 - 选中画板后，点画布上方的「对比」固定第一张。选中另一张，再点「与当前画板对比」。返回画布后可以移除其中一张并换入新画板。对比时两侧可分别适合窗口、一起回到 100%，或联动平移和缩放。低清预览会在相应一侧标出。

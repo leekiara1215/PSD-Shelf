@@ -13,6 +13,59 @@ struct PSDShelf {
 }
 
 final class CanvasWebView: WKWebView {
+    var acceptsFolderDrop: (() -> Bool)?
+    var onFolderDrop: ((String) -> Void)?
+    private var draggingFiles = false
+    private var draggedFolder: String?
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        clearFolderDrop()
+        draggingFiles = sender.draggingPasteboard.types?.contains(.fileURL) == true
+        guard draggingFiles else { return super.draggingEntered(sender) }
+        guard acceptsFolderDrop?() == true,
+              let urls = sender.draggingPasteboard.readObjects(
+                  forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]
+              ) as? [URL], urls.count == 1 else { return [] }
+        var isDirectory: ObjCBool = false
+        let path = urls[0].path
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return [] }
+        draggedFolder = path
+        evaluateJavaScript("setFolderDropActive(true)", completionHandler: nil)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard draggingFiles else { return super.draggingUpdated(sender) }
+        return draggedFolder != nil && acceptsFolderDrop?() == true ? .copy : []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        if draggingFiles { clearFolderDrop() }
+        else { super.draggingExited(sender) }
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard draggingFiles else { return super.prepareForDragOperation(sender) }
+        return draggedFolder != nil && acceptsFolderDrop?() == true
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard draggingFiles else { return super.performDragOperation(sender) }
+        defer { clearFolderDrop() }
+        guard let path = draggedFolder, acceptsFolderDrop?() == true else { return false }
+        onFolderDrop?(path)
+        return true
+    }
+
+    private func clearFolderDrop() {
+        draggingFiles = false
+        if draggedFolder != nil {
+            evaluateJavaScript("setFolderDropActive(false)", completionHandler: nil)
+            draggedFolder = nil
+        }
+    }
+
     override func magnify(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         let y = isFlipped ? point.y : bounds.height - point.y
@@ -29,7 +82,7 @@ final class CanvasWebView: WKWebView {
 final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKDownloadDelegate,
                       WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
     private var window: NSWindow!
-    private var webView: WKWebView!
+    private var webView: CanvasWebView!
     private var startupView: WKWebView?
     private var startupError: NSTextField!
     private var openItem: NSMenuItem!
@@ -99,6 +152,12 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKD
         configuration.userContentController.add(self, name: "shelfStartup")
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "copyReference")
         webView = CanvasWebView(frame: .zero, configuration: configuration)
+        webView.registerForDraggedTypes([.fileURL])
+        webView.acceptsFolderDrop = { [weak self] in
+            guard let self else { return false }
+            return self.ready && !self.quitting && self.window.attachedSheet == nil
+        }
+        webView.onFolderDrop = { [weak self] path in self?.scanFolder(path) }
         webView.navigationDelegate = self
         webView.translatesAutoresizingMaskIntoConstraints = false
 
@@ -394,16 +453,19 @@ final class ShelfApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKD
             guard let self else { return }
             self.panel = nil
             guard result == .OK, let path = picker.url?.path else { return }
-            UserDefaults.standard.set(path, forKey: "lastFolder")
-            Task { @MainActor in
-                do {
-                    _ = try await self.webView.callAsyncJavaScript(
-                        "await scan(path)", arguments: ["path": path], in: nil, contentWorld: .page
-                    )
-                } catch {
-                    let alert = NSAlert(error: error)
-                    _ = await alert.beginSheetModal(for: self.window)
-                }
+            self.scanFolder(path)
+        }
+    }
+
+    private func scanFolder(_ path: String) {
+        UserDefaults.standard.set(path, forKey: "lastFolder")
+        Task { @MainActor in
+            do {
+                _ = try await self.webView.callAsyncJavaScript(
+                    "await scan(path)", arguments: ["path": path], in: nil, contentWorld: .page
+                )
+            } catch {
+                self.showAlert("无法打开文件夹", error.localizedDescription)
             }
         }
     }
