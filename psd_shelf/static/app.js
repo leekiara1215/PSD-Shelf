@@ -57,6 +57,11 @@ let previewRequests = 0;
 let boards = [];
 let scopedBoards = [];
 let scopedDocuments = new Map();
+let folderTree;
+let filteredList = false;
+const expandedFolders = new Set();
+const collapsedFiles = new Set();
+const collapsedFilteredPaths = new Set();
 let rows = [];
 let selection = null;
 let selectedBoard = null;
@@ -243,6 +248,10 @@ function setCatalog(catalog, { background = false, trackChanges = false, retry =
     interestKey = "";
     scopeForm.reset();
     searchInput.value = "";
+    filteredList = false;
+    expandedFolders.clear();
+    collapsedFiles.clear();
+    collapsedFilteredPaths.clear();
     compareBoards = [null, null];
     choosingComparison = false;
     closeComparison(false);
@@ -277,6 +286,7 @@ function setCatalog(catalog, { background = false, trackChanges = false, retry =
   selection = documents.find(doc => doc.name === previousSelection?.name)
     || documents.find(doc => doc.boards.length) || documents[0] || null;
   selectedBoard = matchBoard(selection, previousBoard);
+  if (!sameFolder && selection) revealFolderPath(selection.name);
   const docsByName = new Map(documents.map(doc => [doc.name, doc]));
   compareBoards = compareBoards.map(board => board ? matchBoard(docsByName.get(board.doc.name), board) : null);
   if (compareBoards[0] === compareBoards[1]) compareBoards[1] = null;
@@ -417,8 +427,8 @@ function rebuildScope({ focus = false } = {}) {
   const narrowed = Boolean(query || directory || sized || format || status || date);
   const ordered = sort === "modified" ? [...documents].sort((a, b) =>
     (b.modifiedAt ?? -Infinity) - (a.modifiedAt ?? -Infinity)) : documents;
+  filteredList = narrowed;
   scopedDocuments = new Map();
-  rows = [];
   for (const doc of ordered) {
     if (directory && !doc.name.startsWith(directory + "/")) continue;
     if (format && !doc.name.toLowerCase().endsWith("." + format)) continue;
@@ -431,8 +441,6 @@ function rebuildScope({ focus = false } = {}) {
       (!Number.isFinite(height) || item.record.height === height));
     if (!items.length && (sized || !matched)) continue;
     scopedDocuments.set(doc, items);
-    rows.push({ doc, item: null });
-    for (const item of items) rows.push({ doc, item });
   }
   const visible = documents.flatMap(doc => scopedDocuments.get(doc) || []);
   const layoutChanged = scopedBoards.length !== visible.length || scopedBoards.some((board, i) => board !== visible[i]);
@@ -455,7 +463,8 @@ function rebuildScope({ focus = false } = {}) {
   byId("scope-clear-empty").hidden = !narrowed;
   byId("scope-toggle").classList.toggle("is-active", narrowed || Boolean(sort));
   byId("counts").textContent = folder ? `${scopedDocuments.size} 个文件 · ${visible.length} 个画板` : "";
-  listSpacer.style.height = `${Math.max(ROW_HEIGHT, ROW_HEIGHT * rows.length)}px`;
+  folderTree = buildFolderTree();
+  rebuildListRows();
   renderList();
   updateSelection();
   if (totalBounds && focus) showBounds(totalBounds, true);
@@ -466,13 +475,90 @@ function rebuildScope({ focus = false } = {}) {
 function clearScope() {
   scopeForm.reset();
   searchInput.value = "";
+  collapsedFilteredPaths.clear();
   byId("scope").open = false;
   documentList.scrollTop = 0;
   rebuildScope({ focus: true });
 }
 
+function buildFolderTree() {
+  const root = { folders: new Map(), files: [] };
+  for (const doc of scopedDocuments.keys()) {
+    const parts = doc.name.split("/");
+    const name = parts.pop();
+    let branch = root;
+    let path = "";
+    for (const part of parts) {
+      path = path ? `${path}/${part}` : part;
+      if (!branch.folders.has(part)) {
+        branch.folders.set(part, { name: part, path, folders: new Map(), files: [] });
+      }
+      branch = branch.folders.get(part);
+    }
+    branch.files.push({ doc, name });
+  }
+  return root;
+}
+
+function folderExpanded(path) {
+  return filteredList ? !collapsedFilteredPaths.has(path) : expandedFolders.has(path);
+}
+
+function rebuildListRows() {
+  rows = [];
+  const collapsed = filteredList ? collapsedFilteredPaths : collapsedFiles;
+  function visit(branch, depth) {
+    const children = [...branch.folders.values()].sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+    for (const child of children) {
+      const expanded = folderExpanded(child.path);
+      rows.push({ directory: child, depth, expanded });
+      if (expanded) visit(child, depth + 1);
+    }
+    for (const { doc, name } of branch.files) {
+      const items = scopedDocuments.get(doc);
+      const expanded = items.length ? !collapsed.has(doc.name) : null;
+      rows.push({ doc, name, item: null, depth, expanded });
+      if (expanded) {
+        for (const item of items) rows.push({ doc, name: item.name, item, depth: depth + 1 });
+      }
+    }
+  }
+  visit(folderTree, 0);
+  listSpacer.style.height = `${ROW_HEIGHT * Math.max(1, rows.length)}px`;
+}
+
+function revealFolderPath(filename) {
+  let changed = false;
+  for (let end = filename.indexOf("/"); end >= 0; end = filename.indexOf("/", end + 1)) {
+    const path = filename.slice(0, end);
+    if (folderExpanded(path)) continue;
+    if (filteredList) collapsedFilteredPaths.delete(path);
+    else expandedFolders.add(path);
+    changed = true;
+  }
+  return changed;
+}
+
+function revealListSelection(doc, item) {
+  if (!scopedDocuments.has(doc)) return;
+  let expanded = revealFolderPath(doc.name);
+  if (item) {
+    const collapsed = filteredList ? collapsedFilteredPaths : collapsedFiles;
+    expanded = collapsed.delete(doc.name) || expanded;
+  }
+  if (expanded) rebuildListRows();
+  const index = rows.findIndex(row => row.doc === doc && row.item === item);
+  const top = index * ROW_HEIGHT;
+  if (index >= 0 && (top < documentList.scrollTop ||
+      top + ROW_HEIGHT > documentList.scrollTop + documentList.clientHeight)) {
+    documentList.scrollTop = Math.max(0, top - ROW_HEIGHT);
+  }
+  if (expanded) renderList();
+}
+
 function renderList() {
   listFrame = 0;
+  const focusedPath = document.activeElement?.dataset.disclosurePath;
   const start = Math.min(rows.length, Math.max(0, Math.floor(documentList.scrollTop / ROW_HEIGHT) - 5));
   const end = Math.min(rows.length, start + Math.ceil(documentList.clientHeight / ROW_HEIGHT) + 12);
   listWindow.style.transform = `translateY(${start * ROW_HEIGHT}px)`;
@@ -484,18 +570,34 @@ function renderList() {
     content.append(empty);
   }
   for (let index = start; index < end; index += 1) {
-    const { doc, item } = rows[index];
+    const { directory, expanded, doc, name, item, depth } = rows[index];
+    const line = document.createElement("div");
+    line.className = "shelf-line";
+    line.style.setProperty("--depth", depth);
     const button = document.createElement("button");
-    button.className = item ? "shelf-row is-board" : "shelf-row";
     button.type = "button";
     button.dataset.row = String(index);
+    if (directory) {
+      button.className = "shelf-row is-folder";
+      button.dataset.disclosurePath = directory.path;
+      button.title = directory.path;
+      button.setAttribute("aria-expanded", String(expanded));
+      const label = document.createElement("span");
+      label.className = "folder-name";
+      label.textContent = directory.name;
+      button.append(label);
+      line.append(button);
+      content.append(line);
+      continue;
+    }
+    button.className = item ? "shelf-row is-board" : "shelf-row";
     button.title = item ? `${item.name} · ${doc.name}` : doc.name;
     button.setAttribute("aria-pressed", String(item ? selectedBoard === item : doc === selection && !selectedBoard));
     const title = document.createElement("span");
     title.className = "row-title";
-    const name = document.createElement("span");
-    name.textContent = item?.name || doc.name;
-    title.append(name);
+    const label = document.createElement("span");
+    label.textContent = name;
+    title.append(label);
     if (item) {
       const tag = document.createElement("span");
       tag.className = "row-tag";
@@ -514,17 +616,29 @@ function renderList() {
     note.textContent = item ? `${item.record.width} × ${item.record.height}`
       : `${scopedDocuments.get(doc).length} 个画板${doc.size ? " · " + displayBytes(doc.size) : ""}`;
     button.append(title, note);
+    if (typeof expanded === "boolean") {
+      const toggle = document.createElement("button");
+      toggle.className = "shelf-file-toggle";
+      toggle.type = "button";
+      toggle.dataset.row = String(index);
+      toggle.dataset.disclosurePath = doc.name;
+      toggle.title = expanded ? "收起画板" : "展开画板";
+      toggle.setAttribute("aria-label", `${name} 的画板`);
+      toggle.setAttribute("aria-expanded", String(expanded));
+      line.append(toggle);
+    }
     const checkbox = item && library.checkbox(item);
     if (checkbox) {
-      const line = document.createElement("div");
-      line.className = "shelf-multi-row";
-      line.append(checkbox, button);
-      content.append(line);
-    } else {
-      content.append(button);
+      line.classList.add("shelf-multi-row");
+      line.append(checkbox);
     }
+    line.append(button);
+    content.append(line);
   }
   listWindow.replaceChildren(content);
+  if (focusedPath) {
+    listWindow.querySelector(`[data-disclosure-path="${CSS.escape(focusedPath)}"]`)?.focus({ preventScroll: true });
+  }
 }
 
 function updateSelection() {
@@ -540,7 +654,7 @@ function updateSelection() {
   library.renderActions();
   renderCompareControls();
   renderPhotoshopControls();
-  for (const button of listWindow.querySelectorAll("[data-row]")) {
+  for (const button of listWindow.querySelectorAll("[data-row][aria-pressed]")) {
     const { doc, item } = rows[Number(button.dataset.row)];
     button.setAttribute("aria-pressed", String(item ? selectedBoard === item : doc === selection && !selectedBoard));
   }
@@ -627,10 +741,11 @@ function closeComparison(restoreFocus = true) {
   }
 }
 
-function selectDocument(doc, board = null, navigate = true) {
+function selectDocument(doc, board = null, { navigate = true, reveal = true } = {}) {
   selection = doc;
   selectedBoard = board;
   attemptedZip.delete(doc.id);
+  if (reveal) revealListSelection(doc, board);
   updateSelection();
   if (navigate) showBounds(board?.bounds || boundsFor(scopedDocuments.get(doc) || []));
   scheduleFrame();
@@ -1462,14 +1577,7 @@ function selectAt(point) {
   const rect = new OpenSeadragon.Rect(point.x - 0.00001, point.y - 0.00001, 0.00002, 0.00002);
   const candidates = findBoards(rect, 30, board => board.bounds.containsPoint(point));
   const board = candidates.at(-1);
-  if (board) {
-    selectDocument(board.doc, board, false);
-    const row = rows.findIndex(item => item.item === board);
-    if (row >= 0 && (row * ROW_HEIGHT < documentList.scrollTop ||
-        (row + 1) * ROW_HEIGHT > documentList.scrollTop + documentList.clientHeight)) {
-      documentList.scrollTop = Math.max(0, row * ROW_HEIGHT - ROW_HEIGHT);
-    }
-  }
+  if (board) selectDocument(board.doc, board, { navigate: false });
 }
 
 viewerElement.addEventListener("pointerdown", event => {
@@ -1634,13 +1742,23 @@ viewer.addHandler("tile-load-failed", event => {
 listWindow.addEventListener("click", event => {
   const node = event.target.closest("[data-row]");
   if (!node) return;
-  const { doc, item } = rows[Number(node.dataset.row)];
-  selectDocument(doc, item);
+  const { directory, doc, item } = rows[Number(node.dataset.row)];
+  const path = node.dataset.disclosurePath;
+  if (!path) {
+    selectDocument(doc, item, { reveal: false });
+    return;
+  }
+  const overrides = filteredList ? collapsedFilteredPaths : directory ? expandedFolders : collapsedFiles;
+  if (overrides.has(path)) overrides.delete(path);
+  else overrides.add(path);
+  rebuildListRows();
+  renderList();
 });
 documentList.addEventListener("scroll", () => {
   if (!listFrame) listFrame = requestAnimationFrame(renderList);
 }, { passive: true });
 function filterScope() {
+  collapsedFilteredPaths.clear();
   documentList.scrollTop = 0;
   rebuildScope({ focus: true });
 }
